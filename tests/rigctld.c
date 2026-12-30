@@ -199,10 +199,19 @@ static int rigctld_close_rig(void)
     return retcode;
 }
 
-/* For the guard's watch thread, with the rig lock held */
+/* For the guard, with the rig lock held: open the rig, after closing it if it
+ * still counts as open. Not by rigctld_close_rig(), which asks the guard. */
 static int rigctld_reopen_rig(RIG *rig)
 {
-    int retcode = rig_open(rig);
+    int retcode;
+
+    if (STATE(rig)->comm_state)
+    {
+        rigctld_stream_registry_close_all(&g_stream_registry);
+        rig_close(rig);
+    }
+
+    retcode = rig_open(rig);
 
     if (retcode == RIG_OK)
     {

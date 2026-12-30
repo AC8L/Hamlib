@@ -62,8 +62,9 @@ int rigctld_guard_check(const char *command, vfo_t vfo, const char *arg1,
 
 /* --- Who keyed the radio --- */
 
-/* A client has set the PTT, by a command or through a stream's metadata, and
- * rig_set_ptt() returned retcode. */
+/* A client has set the PTT, by a command or through a stream's metadata, with
+ * this result. After a failure the radio is taken to be keyed: an error, also
+ * a soft one, does not say that it is not. */
 void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode);
 
 /* A client's connection has ended and its streams are closed. owned_tx: one
@@ -82,8 +83,9 @@ void rigctld_guard_before_close(RIG *rig, int last);
 
 /* --- The watch thread --- */
 
-/* Start it, if an option needs it. lock is rigctld's rig lock, reopen opens
- * a closed rig again (called with the lock held). */
+/* Start it, if an option needs it. lock is rigctld's rig lock. reopen closes
+ * the rig and its streams, if it is open, and opens it again; it is called
+ * with the lock held and must not call rigctld_guard_before_close(). */
 int rigctld_guard_start(RIG *rig, void (*lock)(int), int (*reopen)(RIG *));
 
 /* Stop the watch thread. The caller must not hold the rig lock. */

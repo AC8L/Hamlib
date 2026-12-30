@@ -600,7 +600,8 @@ transmit stream is closed for silence (see
 .BR \-\-stream\-keepalive\-timeout ),
 when setting the PTT failed, and before
 .B rigctld
-closes the radio or ends.  If that fails it is tried again every second.
+closes the radio or ends.  If that fails it is tried again every second; after
+repeated I/O errors the radio is closed, with its streams, and opened again.
 .IP
 Not covered: a mode chosen on the radio itself, a VFO that is already in some
 mode when a client changes to it, and a transmission that is not started by

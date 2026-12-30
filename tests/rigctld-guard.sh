@@ -143,7 +143,11 @@ class Server:
              "-vvvvv", *options],
             stdin=subprocess.DEVNULL, stdout=self.log_file,
             stderr=self.log_file)
-        until("start of rigctld " + " ".join(options), self.answers)
+        try:
+            until("start of rigctld " + " ".join(options), self.answers)
+        except BaseException:
+            self.__exit__()     # "with" does not call it for a constructor
+            raise
 
     def answers(self):
         check(self.process.poll() is None, "rigctld ended:\n" + self.log()[-2000:])
@@ -392,24 +396,24 @@ def guard_max_tx_none():
 
 
 def guard_unkeys_streams():
-    with Server("--guard", "--max-tx=3") as server, server.client() as b:
+    # Without a limit, so that it is the end of the client that unkeys
+    with Server("--guard") as server, server.client() as b:
         # Keyed by a stream's metadata: at the end of its client ...
         with server.client() as a:
             TxStream(a).key(b)
         until("PTT off after the stream's client", lambda: b.ptt() == "0", 3)
 
-        # ... and at the limit
-        with server.client() as a:
-            TxStream(a).key(b)
-            until("PTT off at the limit", lambda: b.ptt() == "0", 6)
-
-        # Also when the stream was closed before the client went
+        # ... also when the stream was closed before the client went
         with server.client() as a:
             stream = TxStream(a)
             stream.key(b)
             equal(a.ext("+\\stream_close %d" % stream.id)[-1], OK,
                   "stream_close")
-        until("PTT off after a closed stream", lambda: b.ptt() == "0", 2)
+        until("PTT off after a closed stream", lambda: b.ptt() == "0", 3)
+
+    with Server("--max-tx=2") as server, server.client() as a:
+        TxStream(a).key(a)
+        until("PTT off at the limit", lambda: a.ptt() == "0", 6)
 
 
 def guard_unkeys_a_silent_stream():
@@ -445,10 +449,14 @@ class Proxy:
 
     def __init__(self, port):
         self.radio_port = port
-        self.failures = 0       # answer so many "T ... 0" with an error
+        self.failures = 0       # answer so many "T ... 0" with this error
+        self.error = b"RPRT -8\n"
+        self.key_error = None   # the radio keys, but this is its answer
         self.seen = 0
+        self.no_ptt = False     # answer every T with RPRT -11
         self.down = False       # the link to the radio is gone
         self.links = []
+        self.replace = None     # what goes back in place of the next reply
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(5)
@@ -482,10 +490,16 @@ class Proxy:
             for line in client.makefile("rb"):
                 if re.match(rb"T.* 0$", line.strip()):
                     self.seen += 1
+                if self.no_ptt and line.startswith(b"T"):
+                    client.sendall(b"RPRT -11\n")
+                    continue
+                if re.match(rb"T.* 0$", line.strip()):
                     if self.failures:
                         self.failures -= 1
-                        client.sendall(b"RPRT -8\n")
+                        client.sendall(self.error)
                         continue
+                elif self.key_error and re.match(rb"T.* 1$", line.strip()):
+                    self.replace, self.key_error = self.key_error, None
                 radio.sendall(line)
             radio.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -497,6 +511,8 @@ class Proxy:
                 data = radio.recv(4096)
                 if not data:
                     break
+                if self.replace:
+                    data, self.replace = self.replace, None
                 client.sendall(data)
             client.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -521,6 +537,71 @@ def guard_tries_again():
                 proxy.failures = 2
                 a.send("T 0\n")
                 until("PTT off after a failed T 0", lambda: r.ptt() == "0", 15)
+
+
+def guard_trusts_no_soft_error():
+    with Server() as radio, radio.client() as r:
+        proxy = Proxy(radio.port)
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server("--guard", model=model) as server:
+            # "Not available" to the unkey: the radio is still keyed
+            with server.client() as a:
+                equal(a.ask("T 1"), OK, "T 1")
+                proxy.error = b"RPRT -11\n"
+                proxy.failures = 2
+            until("PTT off after two RPRT -11", lambda: r.ptt() == "0", 10)
+            equal(proxy.seen, 3, "tries")
+
+            # "Rejected" to a keying that did key
+            with server.client() as a:
+                proxy.key_error = b"RPRT -9\n"
+                equal(a.ask("T 1"), REFUSED, "T 1")
+                until("PTT off after a rejected T 1",
+                      lambda: proxy.seen > 3 and r.ptt() == "0", 5)
+
+    # A radio without a PTT: the guard does not try for ever
+    with Server() as radio:
+        proxy = Proxy(radio.port)
+        proxy.no_ptt = True
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server("--guard", model=model) as server:
+            with server.client() as a:
+                equal(a.ask("T 1"), "RPRT -11", "T 1 without a PTT")
+                until("the one try", lambda: proxy.seen > 0, 5)
+                time.sleep(2.5)
+                equal(proxy.seen, 1, "tries without a PTT")
+
+
+def lose_link(option, unkeys):
+    with Server() as radio, radio.client() as r:
+        proxy = Proxy(radio.port)
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server(option, model=model) as server:
+            with server.client() as a:
+                equal(a.ask("T 1"), OK, "T 1")
+                proxy.cut()
+                equal(r.ptt(), "1", "the radio's PTT without its link")
+                proxy.down = False
+                # No command after the loss: nothing tells rigctld of it
+                unkeys(server, a, lambda: r.ptt() == "0")
+            equal(r.ptt(), "0", "PTT")
+
+
+def guard_unkeys_after_an_unseen_loss():
+    def leaves(_, a, off):
+        a.close()
+        until("PTT off after the client went", off)
+
+    def limit(_, a, off):
+        until("PTT off at the limit", off)
+
+    def end(server, _, off):
+        server.end()
+        check(off(), "rigctld ended and left the radio keyed")
+
+    lose_link("--guard", leaves)
+    lose_link("--max-tx=1", limit)
+    lose_link("--guard", end)
 
 
 def guard_unkeys_after_a_lost_link():
@@ -564,6 +645,7 @@ CASES = [guard_checks_its_options, guard_refuses_modes,
          guard_keeps_other_clients_keying, guard_max_tx_unkeys,
          guard_max_tx_none, guard_unkeys_streams, guard_unkeys_a_silent_stream,
          guard_unkeys_at_end, guard_tries_again,
+         guard_trusts_no_soft_error, guard_unkeys_after_an_unseen_loss,
          guard_unkeys_after_a_lost_link]
 
 
@@ -578,7 +660,7 @@ def run(case):
 
 
 cases = [c for c in CASES if not sys.argv[2:] or c.__name__ in sys.argv[2:]]
-reserve_ports(30)
+reserve_ports(40)
 
 with ThreadPoolExecutor(4) as pool:
     results = list(pool.map(run, cases))

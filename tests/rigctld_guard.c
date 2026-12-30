@@ -39,6 +39,9 @@
  * after that only a new client's command would. */
 #define REOPEN_INTERVAL_MS  5000
 #define TRIES_AT_END        3
+/* So many I/O errors in a row, and the link itself is taken to be dead: the
+ * rig still counts as open, but only a new open reaches the radio again. */
+#define ERRORS_TO_REOPEN    2
 
 enum guard_class
 {
@@ -210,6 +213,7 @@ static struct
     int unkey_wanted;           /* Until rig_set_ptt() has done it */
     const char *unkey_reason;
     struct timespec next_try;
+    int io_errors;              /* Of the unkeying, since the last open */
 
     /* The watch thread */
     HAMLIB_ATOMIC int running;
@@ -485,11 +489,22 @@ static void add_keyer(int client_id)
 }
 
 
+/* The library's answer for a rig without a PTT, but also a driver's for a
+ * radio that says "not now" */
+static int no_ptt_error(int retcode)
+{
+    return retcode == -RIG_ENIMPL || retcode == -RIG_ENAVAIL;
+}
+
+
 void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode)
 {
     int on;
 
-    if (!guard_unkeys())
+    /* The set_ptt command refuses any other value before the rig sees it */
+    if (!guard_unkeys()
+            || (ptt != RIG_PTT_OFF && ptt != RIG_PTT_ON
+                && ptt != RIG_PTT_ON_MIC && ptt != RIG_PTT_ON_DATA))
     {
         return;
     }
@@ -501,10 +516,18 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode)
 
     if (retcode != RIG_OK)
     {
-        /* Keying that ended in an I/O error may have keyed the radio, and a
-         * release that failed has left it keyed. */
-        if (!RIG_IS_SOFT_ERRCODE(retcode)
-                || (ptt == RIG_PTT_OFF && (on || guard.keyer_count > 0)))
+        /* A keying that failed may have keyed the radio all the same: the
+         * command was written, and what came back was a timeout or "busy".
+         * The cache does not know of it. Only these two errors may also mean
+         * that there is no PTT to set; then one try has to do. */
+        if (ptt != RIG_PTT_OFF && !no_ptt_error(retcode))
+        {
+            add_keyer(client_id);
+        }
+
+        /* A release that failed has left the radio keyed */
+        if (ptt != RIG_PTT_OFF || !RIG_IS_SOFT_ERRCODE(retcode)
+                || on || guard.keyer_count > 0)
         {
             want_unkey("setting the PTT failed");
         }
@@ -534,7 +557,7 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode)
 static int try_unkey(RIG *rig)
 {
     const char *reason;
-    int wanted, retcode;
+    int wanted, retcode, on;
 
     pthread_mutex_lock(&guard.mutex);
     wanted = guard.unkey_wanted;
@@ -548,14 +571,22 @@ static int try_unkey(RIG *rig)
 
     if (!STATE(rig)->comm_state)
     {
+        pthread_mutex_lock(&guard.mutex);
+        guard.io_errors = 0;
+        pthread_mutex_unlock(&guard.mutex);
         return 0;
     }
 
     retcode = rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF);
+    on = cached_ptt_on(rig);
     pthread_mutex_lock(&guard.mutex);
+    guard.io_errors = retcode == RIG_OK || RIG_IS_SOFT_ERRCODE(retcode)
+                      ? 0 : guard.io_errors + 1;
 
-    /* A radio whose PTT cannot be set at all was not keyed by it either */
-    if (retcode == RIG_OK || retcode == -RIG_ENIMPL || retcode == -RIG_ENAVAIL)
+    /* Only RIG_OK says that it is done; or there is no PTT to set and
+     * nothing says that the radio was ever keyed. */
+    if (retcode == RIG_OK
+            || (no_ptt_error(retcode) && !on && guard.keyer_count == 0))
     {
         set_released();
     }
@@ -615,6 +646,38 @@ void rigctld_guard_stream_silent(RIG *rig)
 }
 
 
+static int guard_link_dead(int errors)
+{
+    int dead;
+
+    pthread_mutex_lock(&guard.mutex);
+    dead = guard.io_errors >= errors;
+    pthread_mutex_unlock(&guard.mutex);
+    return dead;
+}
+
+
+/* With the rig lock held */
+static int guard_reopen(RIG *rig)
+{
+    int retcode;
+
+    rig_debug(RIG_DEBUG_WARN, "rigctld guard: opening the rig again to unkey it\n");
+    retcode = guard.reopen(rig);
+    pthread_mutex_lock(&guard.mutex);
+    guard.io_errors = 0;
+    pthread_mutex_unlock(&guard.mutex);
+
+    if (retcode != RIG_OK)
+    {
+        rig_debug(RIG_DEBUG_ERR, "rigctld guard: rig_open: %s\n",
+                  rigerror2(retcode));
+    }
+
+    return retcode;
+}
+
+
 void rigctld_guard_before_close(RIG *rig, int last)
 {
     int on, tries;
@@ -645,9 +708,9 @@ void rigctld_guard_before_close(RIG *rig, int last)
         {
             hl_usleep(RETRY_INTERVAL_MS * 1000);
 
-            if (!STATE(rig)->comm_state && guard.reopen)
+            if (guard.reopen && (!STATE(rig)->comm_state || guard_link_dead(1)))
             {
-                guard.reopen(rig);
+                guard_reopen(rig);
             }
         }
     }
@@ -714,16 +777,22 @@ static void *guard_watch(void *arg)
 
         guard.lock(1);
 
-        /* After an I/O error rigctld closes the rig and opens it again. If
-         * that has failed for good, nobody else would before the next
-         * client, and the radio may be keyed. */
+        /* When a client's command ends in an I/O error, rigctld closes the
+         * rig and opens it again. If that has failed for good, nobody else
+         * would before the next client, and the radio may be keyed. If it is
+         * the guard that meets the error, there is no such client at all. */
         if (STATE(rig)->comm_state)
         {
             open_seen = now;
+
+            if (guard_link_dead(ERRORS_TO_REOPEN))
+            {
+                guard_reopen(rig);
+            }
         }
         else if (ms_since(&open_seen, &now) >= REOPEN_INTERVAL_MS)
         {
-            guard.reopen(rig);
+            guard_reopen(rig);
             time_now(&open_seen);
         }
 

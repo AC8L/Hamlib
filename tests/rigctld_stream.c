@@ -1921,7 +1921,8 @@ static void *rigctld_stream_feeder_tx(void *arg)
             if (meta.field_mask & RIG_STREAM_META_PTT)
             {
                 rigctld_guard_note_ptt(stream->rig, stream->client_id,
-                                       meta.ptt, ret);
+                                       meta.ptt ? RIG_PTT_ON : RIG_PTT_OFF,
+                                       ret);
             }
 
             stream->packet_count++;
