@@ -62,12 +62,16 @@ int rigctld_guard_check(const char *command, vfo_t vfo, const char *arg1,
 
 /* --- Who keyed the radio --- */
 
+/* Take this before the PTT is set, for rigctld_guard_note_ptt() after it. A
+ * release settles nothing if another thread may have keyed in between. */
+unsigned int rigctld_guard_ptt_mark(void);
+
 /* A client has set the PTT, by a command or through a stream's metadata, with
  * this result. After a failure the radio is taken to be keyed: an error, also
  * a soft one, does not say that it is not. The library may answer metadata
  * without a command to the radio; "off" by_metadata does not cancel an unkey. */
 void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
-                            int by_metadata);
+                            int by_metadata, unsigned int mark);
 
 /* A client's connection has ended and its streams are closed. owned_tx: one
  * of them was a transmit stream. Unkeys the radio if this client had keyed
@@ -77,6 +81,9 @@ void rigctld_guard_client_gone(RIG *rig, int client_id, int owned_tx);
 /* A transmit stream was closed because its client went silent. Does not
  * block and takes no rig lock: a feeder thread calls it. */
 void rigctld_guard_stream_silent(RIG *rig);
+
+/* The backend of a transmit stream has failed. As above, no lock is taken. */
+void rigctld_guard_stream_failed(RIG *rig);
 
 /* The rig is about to be closed: unkey it while it can still be reached. last:
  * rigctld ends, so nobody tries again later; try harder. The caller holds the

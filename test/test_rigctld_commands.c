@@ -33,7 +33,9 @@
 #include "../tests/rigctl_parse.h"
 #include "../tests/rigctld_stream.h"
 #include "../tests/rigctld_client.h"
+#include "../tests/rigctld_guard.h"
 #include <hamlib/rig.h>
+#include "../src/cache.h"
 #include "../src/stream.h"
 #include "../src/stream_convert.h"
 #include "../src/stream_proto.h"
@@ -4000,6 +4002,71 @@ void test_tx_backend_failure_sends_error(void)
     snprintf(close_cmd, sizeof(close_cmd), "\\stream_close %d", stream_id);
     TEST_CHECK(run_cmd(rig, close_cmd, buf, sizeof(buf)) == 0);
 
+    stream_test_end(rig);
+}
+
+
+static pthread_mutex_t guard_test_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void guard_test_rig_lock(int lock)
+{
+    if (lock)
+    {
+        pthread_mutex_lock(&guard_test_lock);
+    }
+    else
+    {
+        pthread_mutex_unlock(&guard_test_lock);
+    }
+}
+
+static int guard_test_ptt(RIG *rig)
+{
+    ptt_t ptt = RIG_PTT_OFF;
+    int cache_ms, timeout_ms;
+
+    rig_get_cache_ptt(rig, &ptt, &cache_ms, &timeout_ms);
+    return ptt;
+}
+
+/* With the guard, a transmit stream whose backend fails unkeys the radio: the
+ * client goes on sending, so nothing else would. */
+void test_tx_backend_failure_unkeys(void)
+{
+    char buf[1024];
+    int stream_id = -1, udp_port = -1;
+    RIG *rig = stream_test_begin();
+    TEST_ASSERT(rig != NULL);
+    TEST_ASSERT(rigctld_guard_set_max_tx("600") == RIG_OK);
+    TEST_ASSERT(rigctld_guard_start(rig, guard_test_rig_lock, rig_open) == RIG_OK);
+
+    TEST_CHECK(run_cmd(rig, "\\stream_open AUDIO_TX PCM_S16 48000",
+                       buf, sizeof(buf)) == 0);
+    TEST_CHECK(parse_open_response(buf, &stream_id, &udp_port) == 0);
+    struct rigctld_stream *s = rigctld_stream_registry_lookup(
+                                   &g_stream_registry, RIG_STREAM_TYPE_AUDIO_TX, stream_id);
+    TEST_ASSERT(s != NULL);
+    int client_sock = create_client_udp_socket();
+    TEST_CHECK(client_sock >= 0);
+
+    TEST_CHECK(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_ON) == RIG_OK);
+    usleep(500 * 1000);
+    TEST_CHECK(guard_test_ptt(rig) == RIG_PTT_ON);
+
+    stream_mark_failed(s->backend_stream, RIG_COMM_REASON_PEER_DISCONNECT);
+    unsigned char payload[480] = { 0 };
+    unsigned char pkt[2048];
+    size_t pkt_len = build_data_packet(pkt, RIG_STREAM_TYPE_AUDIO_TX,
+                                       (uint16_t)stream_id, 0, 0, 48000,
+                                       RIG_STREAM_FMT_ID_PCM_S16, 1,
+                                       payload, sizeof(payload));
+    TEST_CHECK(send_data_pkt(client_sock, udp_port, pkt, pkt_len) == 0);
+    WAIT_UNTIL_MS(guard_test_ptt(rig) == RIG_PTT_OFF, 5000);
+    TEST_CHECK(guard_test_ptt(rig) == RIG_PTT_OFF);
+
+    rigctld_guard_stop();
+    TEST_CHECK(rigctld_guard_set_max_tx("0") == RIG_OK);
+    close(client_sock);
     stream_test_end(rig);
 }
 
@@ -8318,6 +8385,7 @@ TEST_LIST =
     { "tx_sequence_gap",                    test_tx_sequence_gap },
     { "rx_backend_failure_sends_error",     test_rx_backend_failure_sends_error },
     { "tx_backend_failure_sends_error",     test_tx_backend_failure_sends_error },
+    { "tx_backend_failure_unkeys",          test_tx_backend_failure_unkeys },
     { "tx_sequence_gap_implausible",        test_tx_sequence_gap_implausible },
     { "tx_metadata_applied",                test_tx_metadata_applied },
     { "tx_metadata_truncated_rejected",     test_tx_metadata_truncated_rejected },

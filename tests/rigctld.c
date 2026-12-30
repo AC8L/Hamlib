@@ -244,6 +244,12 @@ static void signal_handler(int sig)
     {
     case SIGINT:
     case SIGTERM:
+#ifdef SIGHUP
+    case SIGHUP:
+#endif
+#ifdef SIGQUIT
+    case SIGQUIT:
+#endif
         fprintf(stderr, "\nTerminating application, caught signal %d\n", sig);
         // Close stdin to stop reading input
         fclose(stdin);
@@ -1194,6 +1200,34 @@ int main(int argc, char *argv[])
     }
 
 #endif
+#ifdef SIGHUP
+    /* The radio may be keyed, so also these end rigctld in good order. One
+     * that is ignored stays so: that is what nohup is for. */
+    if (sigaction(SIGHUP, NULL, &act) == 0 && act.sa_handler != SIG_IGN)
+    {
+        memset(&act, 0, sizeof act);
+        act.sa_handler = signal_handler;
+
+        if (sigaction(SIGHUP, &act, NULL))
+        {
+            handle_error(RIG_DEBUG_ERR, "sigaction SIGHUP");
+        }
+    }
+
+#endif
+#ifdef SIGQUIT
+    if (sigaction(SIGQUIT, NULL, &act) == 0 && act.sa_handler != SIG_IGN)
+    {
+        memset(&act, 0, sizeof act);
+        act.sa_handler = signal_handler;
+
+        if (sigaction(SIGQUIT, &act, NULL))
+        {
+            handle_error(RIG_DEBUG_ERR, "sigaction SIGQUIT");
+        }
+    }
+
+#endif
 #elif defined (WIN32)
 
     if (!SetConsoleCtrlHandler(CtrlHandler, TRUE))
@@ -1223,6 +1257,22 @@ int main(int argc, char *argv[])
     if (SIG_ERR == signal(SIGTERM, signal_handler))
     {
         handle_error(RIG_DEBUG_ERR, "signal SIGTERM");
+    }
+
+#endif
+#ifdef SIGHUP
+
+    if (signal(SIGHUP, signal_handler) == SIG_IGN)
+    {
+        signal(SIGHUP, SIG_IGN);
+    }
+
+#endif
+#ifdef SIGQUIT
+
+    if (signal(SIGQUIT, signal_handler) == SIG_IGN)
+    {
+        signal(SIGQUIT, SIG_IGN);
     }
 
 #endif

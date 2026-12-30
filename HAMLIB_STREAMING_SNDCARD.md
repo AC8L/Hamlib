@@ -53,7 +53,8 @@ the tokens then have no effect.
 ## What it offers
 
 One `AUDIO_RX` stream and one `AUDIO_TX` stream at a time: 48000 Hz, one
-channel, `PCM_S16`. The device is asked for exactly that, and the open fails
+channel, `PCM_S16`. While a stream is open, a second open of the same type, by
+whichever client, is refused. The device is asked for exactly that, and the open fails
 if it cannot. A `hw:` device that has only stereo or only another rate is such
 a case; `plughw:` or a `plug` device converts.
 
@@ -84,6 +85,8 @@ buffer and the ring.
   them with `alsamixer`.
 - **PTT.** The source never keys the radio. The application does, with
   `rig_set_ptt()`, or with stream metadata as `HAMLIB_STREAMING.md` describes.
+  If VOX is set on the radio itself, the transmit audio keys it without the
+  PTT.
 - **Timed transmit.** The streams have no timed-transmit flags.
 - **I/Q.** A radio that puts I/Q on its sound card gets no I/Q streams.
 - **Time from the radio.** Capture times are the host's clock.

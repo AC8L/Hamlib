@@ -210,6 +210,7 @@ static struct
     int timing;                 /* A transmission is running since ... */
     struct timespec keyed_since;
     int seen_off;               /* In receive since it was last keyed */
+    unsigned int keyings;       /* Counts what may have keyed the radio */
     int unkey_wanted;           /* Until rig_set_ptt() has done it */
     const char *unkey_reason;
     struct timespec next_try;
@@ -498,8 +499,19 @@ static int no_ptt_error(int retcode)
 }
 
 
+unsigned int rigctld_guard_ptt_mark(void)
+{
+    unsigned int mark;
+
+    pthread_mutex_lock(&guard.mutex);
+    mark = guard.keyings;
+    pthread_mutex_unlock(&guard.mutex);
+    return mark;
+}
+
+
 void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
-                            int by_metadata)
+                            int by_metadata, unsigned int mark)
 {
     int on;
 
@@ -515,6 +527,13 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
      * only what changed: what counts is what the PTT is now. */
     on = cached_ptt_on(rig);
     pthread_mutex_lock(&guard.mutex);
+
+    /* Not a keying that worked and is over: a stream that repeats its "on"
+     * after an unkey sends nothing, and would keep that unkey owed for ever. */
+    if (ptt != RIG_PTT_OFF && (retcode != RIG_OK || on))
+    {
+        guard.keyings++;
+    }
 
     if (retcode != RIG_OK)
     {
@@ -545,7 +564,8 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
 
         add_keyer(client_id);
     }
-    else if (ptt == RIG_PTT_OFF && !on && !(by_metadata && guard.unkey_wanted))
+    else if (ptt == RIG_PTT_OFF && !on && mark == guard.keyings
+             && !(by_metadata && guard.unkey_wanted))
     {
         /* Metadata that repeats the last "off" that worked is not sent to
          * the radio, so its RIG_OK does not settle an unkey that is owed. */
@@ -561,9 +581,11 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
 static int try_unkey(RIG *rig)
 {
     const char *reason;
+    unsigned int mark;
     int wanted, retcode, on;
 
     pthread_mutex_lock(&guard.mutex);
+    mark = guard.keyings;
     wanted = guard.unkey_wanted;
     reason = guard.unkey_reason;
     pthread_mutex_unlock(&guard.mutex);
@@ -592,7 +614,12 @@ static int try_unkey(RIG *rig)
     if (retcode == RIG_OK
             || (no_ptt_error(retcode) && !on && guard.keyer_count == 0))
     {
-        set_released();
+        /* A feeder thread does not wait for the rig lock. If one has keyed
+         * meanwhile, this may have come before it: once more, at once. */
+        if (mark == guard.keyings)
+        {
+            set_released();
+        }
     }
     else
     {
@@ -646,6 +673,19 @@ void rigctld_guard_stream_silent(RIG *rig)
 
     pthread_mutex_lock(&guard.mutex);
     want_unkey("the transmit stream is silent");
+    pthread_mutex_unlock(&guard.mutex);
+}
+
+
+void rigctld_guard_stream_failed(RIG *rig)
+{
+    if (!guard_unkeys() || !cached_ptt_on(rig))
+    {
+        return;
+    }
+
+    pthread_mutex_lock(&guard.mutex);
+    want_unkey("the transmit stream has failed");
     pthread_mutex_unlock(&guard.mutex);
 }
 

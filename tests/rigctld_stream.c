@@ -1845,7 +1845,10 @@ static void *rigctld_stream_feeder_tx(void *arg)
         {
             rig_debug(RIG_DEBUG_ERR, "%s: fd %d >= FD_SETSIZE\n",
                       __func__, stream->udp_sock);
-            break;
+            stream->running = 0;
+            rigctld_stream_auto_close(&g_stream_registry, stream);
+            rigctld_guard_stream_silent(stream->rig);
+            return NULL;
         }
 
 #endif
@@ -1915,6 +1918,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
             struct rig_stream_metadata meta;
             stream_metadata_unpack(pkt_buf + RIG_STREAM_HEADER_SIZE,
                                    hdr.payload_len, &meta);
+            unsigned int mark = rigctld_guard_ptt_mark();
             int ret = rig_stream_write_metadata(stream->rig,
                                                 stream->backend_stream, &meta);
 
@@ -1922,7 +1926,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
             {
                 rigctld_guard_note_ptt(stream->rig, stream->client_id,
                                        meta.ptt ? RIG_PTT_ON : RIG_PTT_OFF,
-                                       ret, 1);
+                                       ret, 1, mark);
             }
 
             stream->packet_count++;
@@ -2094,6 +2098,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
                     struct timespec now;
 
                     rigctld_stream_backend_failed(stream, wret);
+                    rigctld_guard_stream_failed(stream->rig);
                     clock_gettime(CLOCK_MONOTONIC, &now);
 
                     if (stream_error_reminder_due(stream, &now))

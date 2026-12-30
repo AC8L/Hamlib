@@ -107,6 +107,12 @@ test_rigctld_stream_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests -DRIGCTLD_ST
 test_rigctld_stream_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
 test_rigctld_stream_LDADD = $(LDADD) $(PTHREAD_LIBS) $(NET_LIBS)
 
+check_PROGRAMS += test_rigctld_guard
+test_rigctld_guard_SOURCES = test_rigctld_guard.c $(top_srcdir)/tests/rigctld_guard.c
+test_rigctld_guard_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
+test_rigctld_guard_CFLAGS = $(AM_CFLAGS) $(PTHREAD_CFLAGS)
+test_rigctld_guard_LDADD = $(LDADD) $(PTHREAD_LIBS)
+
 test_rigstreamtest_SOURCES = test_rigstreamtest.c $(top_srcdir)/tests/rigstreamtest_util.c
 test_rigstreamtest_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/tests
 test_rigstreamtest_LDADD = $(LDADD)

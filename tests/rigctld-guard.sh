@@ -46,6 +46,11 @@ PORTS = []
 PORT_LOCK = threading.Lock()
 
 
+# Whatever started this test may ignore them, and rigctld would inherit that
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+
+
 class Failed(Exception):
     pass
 
@@ -165,10 +170,10 @@ class Server:
         with open(self.log_name, errors="replace") as log:
             return log.read()
 
-    def end(self):
+    def end(self, signum=signal.SIGTERM):
         """TERM, as systemd ends it; the log up to the end."""
-        self.process.send_signal(signal.SIGTERM)
-        equal(self.process.wait(SLOW), 0, "exit status after TERM")
+        self.process.send_signal(signum)
+        equal(self.process.wait(SLOW), 0, "exit status after %s" % signum)
         return self.log()
 
     def __enter__(self):
@@ -426,16 +431,19 @@ def guard_unkeys_a_silent_stream():
 
 
 def guard_unkeys_at_end():
-    for option in ("--guard", "--max-tx=600"):
+    for option, signum in (("--guard", signal.SIGTERM),
+                           ("--max-tx=600", signal.SIGTERM),
+                           ("--guard", signal.SIGHUP),
+                           ("--guard", signal.SIGQUIT)):
         with Server(option) as server, server.client() as a:
             equal(a.ask("T 1"), OK, "T 1")
             keyed_log = len(server.log())
-            log = server.end()[keyed_log:]
+            log = server.end(signum)[keyed_log:]
             off = log.find("dummy_set_ptt entered")
             close = log.find("dummy_close entered")
             check(0 <= off < close,
-                  "%s: PTT off at %d, close at %d of the log's end"
-                  % (option, off, close))
+                  "%s, %s: PTT off at %d, close at %d of the log's end"
+                  % (option, signum, off, close))
 
     with Server() as server, server.client() as a:
         equal(a.ask("T 1"), OK, "T 1")
@@ -670,6 +678,36 @@ def guard_unkeys_after_a_lost_link():
             until("PTT off with the link back", lambda: r.ptt() == "0")
 
 
+def guard_reads_a_failed_stream_open():
+    opening = "+\\stream_open audio_tx pcm_s16 48000 channels=1"
+
+    # Without "+" the command is refused before its options are read
+    with Server("--guard") as server, server.client() as c:
+        equal(c.ask(opening[1:]), "RPRT -8", "stream_open without +")
+        equal(c.ext("+T 0"), ["set_ptt: 0", OK], "T 0 after it")
+
+    with Server("-A", "secret") as server, server.client() as c:
+        for command, name in ((opening, "stream_open:"), ("+T 0", "set_ptt: 0")):
+            reply = c.ext(command)
+            check(reply[0].startswith(name) and len(reply) == 2,
+                  "%s without the password: %r" % (command, reply))
+
+    with Server() as radio:
+        proxy = Proxy(radio.port)
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server("--guard", model=model) as server:
+            # The link goes, and rigctld gives up: the rig is closed
+            with server.client() as a:
+                proxy.cut()
+                a.send("F 7074000\n")
+                a.file.read()
+
+            with server.client() as c:
+                equal(c.ext(opening)[-1], "RPRT -6", "stream_open, rig closed")
+                proxy.down = False
+                equal(c.ext("+T 0"), ["set_ptt: 0", OK], "T 0 after it")
+
+
 def guard_checks_its_options():
     for option in ("--max-tx=x", "--max-tx=", "--max-tx=-1", "--max-tx=3601",
                    "--max-tx=5s", "--max-tx=99999999999999999999",
@@ -695,7 +733,7 @@ CASES = [guard_checks_its_options, guard_refuses_modes,
          guard_unkeys_at_end, guard_tries_again,
          guard_trusts_no_soft_error, guard_trusts_no_repeated_metadata,
          guard_forgets_errors_after_a_release, guard_unkeys_after_an_unseen_loss,
-         guard_unkeys_after_a_lost_link]
+         guard_unkeys_after_a_lost_link, guard_reads_a_failed_stream_open]
 
 
 def run(case):

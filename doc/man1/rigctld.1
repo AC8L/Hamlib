@@ -597,11 +597,21 @@ and the settings of the daemon itself.  The memory is refused as a VFO.
 .IP
 The radio is set to receive when the connection that keyed it ends, when a
 transmit stream is closed for silence (see
-.BR \-\-stream\-keepalive\-timeout ),
-when setting the PTT failed, and before
+.BR \-\-stream\-keepalive\-timeout )
+or its sound device fails, when setting the PTT failed, and before
 .B rigctld
 closes the radio or ends.  If that fails it is tried again every second; after
 repeated I/O errors the radio is closed, with its streams, and opened again.
+A keying that is rejected or fails in another way counts as one that may have
+keyed the radio, so it can end another client's transmission.
+.IP
+A client sets the silence timeout of its own stream, up to 3600 seconds, and
+only
+.B \-\-max\-tx
+bounds a keyed stream that keeps sending.
+.IP
+This option alone refuses no mode; see
+.BR \-\-refuse\-modes .
 .IP
 Not covered: a mode chosen on the radio itself, a VFO that is already in some
 mode when a client changes to it, and a transmission that is not started by
@@ -632,7 +642,9 @@ the metadata of a stream, or a client that is gone without closing its
 connection.  Setting the PTT on again does not extend a transmission.  The
 radio is also set to receive when setting the PTT failed and before
 .B rigctld
-closes it or ends.
+closes it or ends.  Without
+.B \-\-guard
+it is not set to receive when the client that keyed it goes.
 .
 .TP
 .BR \-h ", " \-\-help

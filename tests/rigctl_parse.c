@@ -1619,6 +1619,7 @@ int rigctl_parse(RIG *my_rig, FILE *fin, FILE *fout, char *argv[], int argc,
     int preauth_command;
     int sensitive_command;
     int lock_held = 0;
+    unsigned int ptt_mark;
     union rigctl_command_input prepared = { 0 };
 
     rig_debug(RIG_DEBUG_TRACE, "%s: called, interactive=%d\n", __func__,
@@ -2753,37 +2754,41 @@ readline_repeat:
 
     if (password_missing)
     {
-        fflush(fin);
         retcode = -RIG_ESECURITY;
     }
     else
     {
         retcode = rigctld_guard_check(cmd_entry->name, vfo, p1, p2, p3);
 
-        if (retcode != RIG_OK)
-        {
-            /* The channel's fields follow on the line of a set_channel; they
-             * must not be taken for commands. */
-            if (cmd == 'H' && interactive)
-            {
-                int c;
-
-                if (lock_held)
-                {
-                    sync_cb(0);
-                    lock_held = 0;
-                }
-
-                while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r');
-            }
-        }
-        else
+        if (retcode == RIG_OK)
         {
             retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
                                             preauth_command, *ext_resp_ptr,
                                             &open_retcode);
         }
+    }
 
+    /* A channel's fields and a stream's options follow on the line of the
+     * command. If it fails here they must not be taken for commands. */
+    if (retcode != RIG_OK && interactive && (cmd == 'H' || cmd == 0xb1))
+    {
+        int c;
+
+        if (lock_held)
+        {
+            sync_cb(0);
+            lock_held = 0;
+        }
+
+        while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r');
+    }
+
+    if (password_missing)
+    {
+        fflush(fin);
+    }
+    else
+    {
         if (retcode == RIG_OK
                 && rigctl_command_has_trailing_input(cmd, p1))
         {
@@ -2841,6 +2846,7 @@ readline_repeat:
                 }
             }
 
+            ptt_mark = rigctld_guard_ptt_mark();
             retcode = (*cmd_entry->rig_routine)(my_rig,
                                                 fout,
                                                 &prepared,
@@ -2863,7 +2869,7 @@ readline_repeat:
                 if (sscanf(p1, "%d", &ptt) == 1)
                 {
                     rigctld_guard_note_ptt(my_rig, rigctld_client_id_get(),
-                                           ptt, retcode, 0);
+                                           ptt, retcode, 0, ptt_mark);
                 }
             }
         }
