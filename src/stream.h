@@ -264,6 +264,8 @@ struct rig_stream_state
      * streams, used in place of the model's. NULL (the default): the model's.
      * Set before rig_open() returns and constant from then on. */
     const struct rig_stream_ops *fallback_ops;
+    void *fallback_priv;            /* That source's own data for the session;
+                                     * released with free() in the cleanup */
 };
 
 

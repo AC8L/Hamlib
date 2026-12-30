@@ -643,6 +643,33 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
+dnl Check for ALSA, used for the sound card stream source.
+AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
+AC_ARG_WITH([alsa],
+    [AS_HELP_STRING([--without-alsa],
+        [disable the ALSA sound card stream source @<:@default=yes@:>@])],
+        [cf_with_alsa=$with_alsa],
+        [cf_with_alsa=yes]
+    )
+
+AC_MSG_RESULT([$cf_with_alsa])
+
+HAMLIB_PC_ALSA=""
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    PKG_CHECK_MODULES([ALSA],
+                      [alsa],
+                      [AC_DEFINE([HAVE_ALSA],
+                          [1],
+                          [Define if ALSA (alsa-lib) is available])
+                      HAMLIB_PC_ALSA="alsa"],
+                      [AC_MSG_WARN([ALSA not found, the sound card stream source will be disabled])
+                      cf_with_alsa=no
+                      ])
+    ])
+
+AC_SUBST([HAMLIB_PC_ALSA])
+
 
 dnl libxml2 required for rigmem XML support; make it build time optional.
 AC_MSG_CHECKING([whether to build rigmem XML support])
@@ -1084,6 +1111,7 @@ echo \
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
     With libsamplerate support      ${cf_with_samplerate}
+    With ALSA sound card streams    ${cf_with_alsa}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}

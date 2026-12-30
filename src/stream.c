@@ -217,6 +217,7 @@ void rig_stream_state_cleanup(struct rig_stream_state *state)
     pthread_cond_destroy(&state->stream_idle);
     pthread_mutex_destroy(&state->stream_mutex);
     free(state->session_caps);
+    free(state->fallback_priv);
     free(state);
 }
 
