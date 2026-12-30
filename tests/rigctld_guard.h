@@ -64,8 +64,10 @@ int rigctld_guard_check(const char *command, vfo_t vfo, const char *arg1,
 
 /* A client has set the PTT, by a command or through a stream's metadata, with
  * this result. After a failure the radio is taken to be keyed: an error, also
- * a soft one, does not say that it is not. */
-void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode);
+ * a soft one, does not say that it is not. The library may answer metadata
+ * without a command to the radio; "off" by_metadata does not cancel an unkey. */
+void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
+                            int by_metadata);
 
 /* A client's connection has ended and its streams are closed. owned_tx: one
  * of them was a transmit stream. Unkeys the radio if this client had keyed

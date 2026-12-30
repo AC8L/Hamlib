@@ -572,6 +572,54 @@ def guard_trusts_no_soft_error():
                 equal(proxy.seen, 1, "tries without a PTT")
 
 
+def guard_trusts_no_repeated_metadata():
+    with Server() as radio, radio.client() as r:
+        proxy = Proxy(radio.port)
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server("--guard", model=model) as server, server.client() as a:
+            stream = TxStream(a)
+
+            def released():
+                stream.ptt(0)
+                return proxy.seen > 0
+            until("the first PTT off by metadata", released)
+            time.sleep(0.5)     # its answer is there, and no unkey is owed
+
+            # Rejected, though it keyed the radio, and so are the first unkeys
+            seen = proxy.seen
+            proxy.error = b"RPRT -9\n"
+            proxy.failures = 2
+            proxy.key_error = b"RPRT -9\n"
+
+            # Once: a second one would succeed, and make the next "off" new
+            stream.ptt(1)
+            until("the keying by metadata", lambda: proxy.key_error is None)
+
+            # The same "off" as before: nothing of it reaches the radio
+            def unkeyed():
+                stream.ptt(0)
+                return proxy.seen >= seen + 3 and r.ptt() == "0"
+            until("PTT off while the stream repeats its off", unkeyed, 10)
+
+
+def guard_forgets_errors_after_a_release():
+    with Server() as radio, radio.client() as r:
+        proxy = Proxy(radio.port)
+        model = ("-m", "2", "-r", "127.0.0.1:%d" % proxy.port)
+        with Server("--guard", "--max-tx=2", model=model) as server:
+            with server.client() as b:
+                with server.client() as a:
+                    equal(a.ask("T 1"), OK, "T 1")
+                    proxy.error = b"RPRT -6\n"
+                    proxy.failures = 2
+                until("two failed unkeys", lambda: proxy.failures == 0, 5)
+                equal(b.ask("T 0"), OK, "T 0 by another client")
+                equal(b.ask("T 1"), OK, "T 1 by another client")
+                until("PTT off at the limit", lambda: r.ptt() == "0", 6)
+                check("opening the rig again" not in server.log(),
+                      "the guard reopened a healthy rig")
+
+
 def lose_link(option, unkeys):
     with Server() as radio, radio.client() as r:
         proxy = Proxy(radio.port)
@@ -645,7 +693,8 @@ CASES = [guard_checks_its_options, guard_refuses_modes,
          guard_keeps_other_clients_keying, guard_max_tx_unkeys,
          guard_max_tx_none, guard_unkeys_streams, guard_unkeys_a_silent_stream,
          guard_unkeys_at_end, guard_tries_again,
-         guard_trusts_no_soft_error, guard_unkeys_after_an_unseen_loss,
+         guard_trusts_no_soft_error, guard_trusts_no_repeated_metadata,
+         guard_forgets_errors_after_a_release, guard_unkeys_after_an_unseen_loss,
          guard_unkeys_after_a_lost_link]
 
 
@@ -660,7 +709,7 @@ def run(case):
 
 
 cases = [c for c in CASES if not sys.argv[2:] or c.__name__ in sys.argv[2:]]
-reserve_ports(40)
+reserve_ports(50)
 
 with ThreadPoolExecutor(4) as pool:
     results = list(pool.map(run, cases))

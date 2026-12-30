@@ -530,6 +530,7 @@ static void test_capture_overrun_is_accounted(void)
     struct rig_stream_read_info info;
     int16_t audio[480];
     size_t n;
+    uint64_t lost_index = 0;
     int lost_seen = 0, next_seen = 0;
 
     for (int i = 0; i < 100 && !next_seen; i++)
@@ -541,14 +542,18 @@ static void test_capture_overrun_is_accounted(void)
         if (!lost_seen && (info.drop_flags & RIG_STREAM_DROP_OVERRUN))
         {
             lost_seen = 1;
+            lost_index = info.sample_index;
             TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISCONTINUITY);
             TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISC_OVERRUN);
         }
 
         /* The source's own mark: the newest anchor stands where the audio
-         * goes on, and the read that begins there or behind it has its flag. */
+         * goes on, and the read that begins there or behind it has its flag.
+         * The source fills the gap first and marks it then, so for a moment
+         * the newest anchor is still the one before the loss. */
         if (lost_seen
                 && rig_stream_get_time_anchor(stream, &anchor) == RIG_OK
+                && anchor.sample_index > lost_index
                 && info.sample_index >= anchor.sample_index)
         {
             next_seen = 1;

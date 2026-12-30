@@ -2863,7 +2863,7 @@ readline_repeat:
                 if (sscanf(p1, "%d", &ptt) == 1)
                 {
                     rigctld_guard_note_ptt(my_rig, rigctld_client_id_get(),
-                                           ptt, retcode);
+                                           ptt, retcode, 0);
                 }
             }
         }

@@ -1922,7 +1922,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
             {
                 rigctld_guard_note_ptt(stream->rig, stream->client_id,
                                        meta.ptt ? RIG_PTT_ON : RIG_PTT_OFF,
-                                       ret);
+                                       ret, 1);
             }
 
             stream->packet_count++;

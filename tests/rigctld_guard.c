@@ -454,6 +454,7 @@ static void set_released(void)
     guard.timing = 0;
     guard.seen_off = 1;
     guard.unkey_wanted = 0;
+    guard.io_errors = 0;
 }
 
 
@@ -497,7 +498,8 @@ static int no_ptt_error(int retcode)
 }
 
 
-void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode)
+void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode,
+                            int by_metadata)
 {
     int on;
 
@@ -543,8 +545,10 @@ void rigctld_guard_note_ptt(RIG *rig, int client_id, int ptt, int retcode)
 
         add_keyer(client_id);
     }
-    else if (ptt == RIG_PTT_OFF && !on)
+    else if (ptt == RIG_PTT_OFF && !on && !(by_metadata && guard.unkey_wanted))
     {
+        /* Metadata that repeats the last "off" that worked is not sent to
+         * the radio, so its RIG_OK does not settle an unkey that is owed. */
         set_released();
     }
 
@@ -643,6 +647,17 @@ void rigctld_guard_stream_silent(RIG *rig)
     pthread_mutex_lock(&guard.mutex);
     want_unkey("the transmit stream is silent");
     pthread_mutex_unlock(&guard.mutex);
+}
+
+
+static int unkey_owed(void)
+{
+    int owed;
+
+    pthread_mutex_lock(&guard.mutex);
+    owed = guard.unkey_wanted;
+    pthread_mutex_unlock(&guard.mutex);
+    return owed;
 }
 
 
@@ -776,6 +791,14 @@ static void *guard_watch(void *arg)
         }
 
         guard.lock(1);
+
+        /* A client may have released the PTT while this waited for the lock */
+        if (!unkey_owed())
+        {
+            guard.lock(0);
+            open_seen = now;
+            continue;
+        }
 
         /* When a client's command ends in an I/O error, rigctld closes the
          * rig and opens it again. If that has failed for good, nobody else
