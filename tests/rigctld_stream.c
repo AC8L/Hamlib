@@ -32,6 +32,7 @@
 
 #include "rigctld_stream.h"
 #include "rigctld_client.h"
+#include "rigctld_guard.h"
 #include "stream_convert.h"
 #include "stream.h"
 #include <string.h>
@@ -533,6 +534,34 @@ int rigctld_stream_registry_close_by_client(struct rigctld_stream_registry *reg,
 int rigctld_stream_registry_close_all(struct rigctld_stream_registry *reg)
 {
     return rigctld_stream_registry_close_matching(reg, 0, 1);
+}
+
+
+int rigctld_stream_registry_client_transmits(
+    struct rigctld_stream_registry *reg, int client_id)
+{
+    int t, i;
+    int found = 0;
+
+    pthread_mutex_lock(&reg->lock);
+
+    for (t = 0; t < RIG_STREAM_TYPE_COUNT; t++)
+    {
+        for (i = 0; stream_type_is_tx((rig_stream_type_t)t)
+                && i < RIGCTLD_MAX_STREAMS; i++)
+        {
+            const struct rigctld_stream *stream = reg->streams[t][i];
+
+            if (stream && stream->client_id == client_id
+                    && !stream->auto_closed)
+            {
+                found = 1;
+            }
+        }
+    }
+
+    pthread_mutex_unlock(&reg->lock);
+    return found;
 }
 
 
@@ -1800,6 +1829,7 @@ static void *rigctld_stream_feeder_tx(void *arg)
                       __func__, stream->stream_id);
             stream->running = 0;
             rigctld_stream_auto_close(&g_stream_registry, stream);
+            rigctld_guard_stream_silent(stream->rig);
             return NULL;
         }
 
@@ -1885,8 +1915,15 @@ static void *rigctld_stream_feeder_tx(void *arg)
             struct rig_stream_metadata meta;
             stream_metadata_unpack(pkt_buf + RIG_STREAM_HEADER_SIZE,
                                    hdr.payload_len, &meta);
-            rig_stream_write_metadata(stream->rig, stream->backend_stream,
-                                      &meta);
+            int ret = rig_stream_write_metadata(stream->rig,
+                                                stream->backend_stream, &meta);
+
+            if (meta.field_mask & RIG_STREAM_META_PTT)
+            {
+                rigctld_guard_note_ptt(stream->rig, stream->client_id,
+                                       meta.ptt, ret);
+            }
+
             stream->packet_count++;
             continue;
         }

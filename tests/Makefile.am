@@ -52,7 +52,7 @@ check_PROGRAMS = \
 noinst_PROGRAMS = rigstreamtest
 
 DAEMONCLIENTSRC = daemon_client.c daemon_client.h
-RIGCOMMONSRC = rigctl_parse.c rigctl_parse.h rigctld_stream.c rigctld_stream.h rigctld_client.c rigctld_client.h $(DAEMONCLIENTSRC) dumpcaps.c dumpstate.c uthash.h rig_tests.c rig_tests.h dumpcaps.h
+RIGCOMMONSRC = rigctl_parse.c rigctl_parse.h rigctld_stream.c rigctld_stream.h rigctld_guard.c rigctld_guard.h rigctld_client.c rigctld_client.h $(DAEMONCLIENTSRC) dumpcaps.c dumpstate.c uthash.h rig_tests.c rig_tests.h dumpcaps.h
 DMSSRC = dms_display.c dms_display.h
 ROTCOMMONSRC = rotctl_parse.c rotctl_parse.h dumpcaps_rot.c uthash.h dumpcaps_rot.h $(DMSSRC)
 AMPCOMMONSRC = ampctl_parse.c ampctl_parse.h dumpcaps_amp.c uthash.h 
@@ -162,6 +162,7 @@ EXTRA_DIST = \
 	cachetest.sh \
 	hamlib_tuner_control \
 	rig_split_lst.awk \
+	rigctld-guard.sh \
 	rigmatrix_head.html \
 	rigstreamtest-dummy.sh \
 	rigstreamtest-sndcard.sh \
@@ -179,6 +180,7 @@ EXTRA_DIST = \
 # Omitting cachetest.sh because it needs 2 instances of rigctld running
 check_SCRIPTS = \
 	amptest.sh \
+	rigctld-guard.sh \
 	rigstreamtest-dummy.sh \
 	rigstreamtest-sndcard.sh \
 	testcaps.sh \

@@ -584,6 +584,52 @@ and
 .B \\\\stream_list.
 .
 .TP
+.BR \-\-guard
+Guard a radio that is served to clients nobody watches.  Commands no control
+or streaming client needs are refused with
+.B RPRT \-9
+(rejected): raw commands
+.RB ( w ", " W ", " \\\\send_raw ),
+memories, channels, VFO operations and scanning, Morse, voice memories and
+DTMF, GPIO,
+.BR \\\\reset ", " \\\\set_conf ", " \\\\pause ", " \\\\halt
+and the settings of the daemon itself.  The memory is refused as a VFO.
+.IP
+The radio is set to receive when the connection that keyed it ends, when a
+transmit stream is closed for silence (see
+.BR \-\-stream\-keepalive\-timeout ),
+when setting the PTT failed, and before
+.B rigctld
+closes the radio or ends.  If that fails it is tried again every second.
+.IP
+Not covered: a mode chosen on the radio itself, a VFO that is already in some
+mode when a client changes to it, and a transmission that is not started by
+the PTT, such as by VOX or the tuner.
+.
+.TP
+.BR \-\-refuse\-modes = \fImode\fP[,\fImode\fP...]
+Never select these modes for a client:
+.BR M ", " X " and " K
+with one of them, or with a mode name Hamlib does not know, are answered with
+.B RPRT \-9
+(rejected).  The names are Hamlib's, such as
+.BR CW,CWR .
+Works with and without
+.BR \-\-guard ;
+without it, raw commands and memories can still change the mode.
+.
+.TP
+.BR \-\-max\-tx = \fIseconds\fP
+Set the radio to receive when it has been keyed for longer than this
+(0\(en3600, default 0 = no limit), whoever keyed it: a client's
+.BR T ,
+the metadata of a stream, or a client that is gone without closing its
+connection.  Setting the PTT on again does not extend a transmission.  The
+radio is also set to receive when setting the PTT failed and before
+.B rigctld
+closes it or ends.
+.
+.TP
 .BR \-h ", " \-\-help
 Show a summary of these options and exit.
 .

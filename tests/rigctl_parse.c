@@ -79,6 +79,7 @@ extern int read_history();
 #include "rigctl_protocol.h"
 
 #include "rigctl_parse.h"
+#include "rigctld_guard.h"
 #include "rigctld_stream.h"
 #include "stream_convert.h"
 #include "rigctld_client.h"
@@ -2757,9 +2758,31 @@ readline_repeat:
     }
     else
     {
-        retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
-                                        preauth_command, *ext_resp_ptr,
-                                        &open_retcode);
+        retcode = rigctld_guard_check(cmd_entry->name, vfo, p1, p2, p3);
+
+        if (retcode != RIG_OK)
+        {
+            /* The channel's fields follow on the line of a set_channel; they
+             * must not be taken for commands. */
+            if (cmd == 'H' && interactive)
+            {
+                int c;
+
+                if (lock_held)
+                {
+                    sync_cb(0);
+                    lock_held = 0;
+                }
+
+                while ((c = fgetc(fin)) != EOF && c != '\n' && c != '\r');
+            }
+        }
+        else
+        {
+            retcode = rigctl_dispatch_ready(my_rig, cmd_entry, cmd,
+                                            preauth_command, *ext_resp_ptr,
+                                            &open_retcode);
+        }
 
         if (retcode == RIG_OK
                 && rigctl_command_has_trailing_input(cmd, p1))
@@ -2832,6 +2855,17 @@ readline_repeat:
                                                 p1,
                                                 p2 ? p2 : "",
                                                 p3 ? p3 : "");
+
+            if (cmd == 'T' && is_rigctld)
+            {
+                int ptt;
+
+                if (sscanf(p1, "%d", &ptt) == 1)
+                {
+                    rigctld_guard_note_ptt(my_rig, rigctld_client_id_get(),
+                                           ptt, retcode);
+                }
+            }
         }
 
         if (lock_held)
@@ -6546,6 +6580,7 @@ declare_proto_rig(set_vfo_opt)
 /* '0xf1'--halt rigctld daemon */
 declare_proto_rig(halt)
 {
+    rigctld_guard_before_close(rig, 1);
     /* a bit rough, TODO: clean daemon shutdown */
     exit(0);
 

@@ -74,6 +74,7 @@
 #include "network.h"
 
 #include "rigctl_parse.h"
+#include "rigctld_guard.h"
 #include "rigctld_stream.h"
 #include "rigctld_client.h"
 #include "daemon_client.h"
@@ -125,6 +126,10 @@ static struct option long_options[] =
     {"stream-time-stale-invalidate", 1, 0, 1002},
     {"stream-source-id",             1, 0, 1006},
     {"stream-keepalive-timeout",     1, 0, 1007},
+    {"guard",                        0, 0, 1008},
+    {"refuse-modes",                 1, 0, 1009},
+    {"max-tx",                       1, 0, 1010},
+    {"guard-list",                   0, 0, 1011}, /* for rigctld-guard.sh */
     {0, 0, 0, 0}
 };
 
@@ -189,7 +194,21 @@ static int rigctld_close_rig(void)
     int retcode;
 
     rigctld_stream_registry_close_all(&g_stream_registry);
+    rigctld_guard_before_close(my_rig, 0);
     retcode = rig_close(my_rig);
+    return retcode;
+}
+
+/* For the guard's watch thread, with the rig lock held */
+static int rigctld_reopen_rig(RIG *rig)
+{
+    int retcode = rig_open(rig);
+
+    if (retcode == RIG_OK)
+    {
+        rigctl_refresh_powerstat(rig);
+    }
+
     return retcode;
 }
 
@@ -473,6 +492,36 @@ int main(int argc, char *argv[])
             }
 
             break;
+
+        case 1008:
+            rigctld_guard_enable();
+            break;
+
+        case 1009:
+            if (rigctld_guard_refuse_modes(optarg) != RIG_OK)
+            {
+                fprintf(stderr,
+                        "refuse-modes must be mode names separated by commas, not '%s'\n",
+                        optarg);
+                exit(2);
+            }
+
+            break;
+
+        case 1010:
+            if (rigctld_guard_set_max_tx(optarg) != RIG_OK)
+            {
+                fprintf(stderr,
+                        "max-tx must be 0-%d seconds (0 = no limit), not '%s'\n",
+                        RIGCTLD_GUARD_MAX_TX_LIMIT, optarg);
+                exit(2);
+            }
+
+            break;
+
+        case 1011:
+            rigctld_guard_list(stdout);
+            exit(0);
 
         case 'm':
             my_model = atoi(optarg);
@@ -1202,6 +1251,13 @@ int main(int argc, char *argv[])
         exit(1);
     }
 
+    if (rigctld_guard_start(my_rig, mutex_rigctld, rigctld_reopen_rig)
+            != RIG_OK)
+    {
+        fprintf(stderr, "Unable to start the guard's watch thread\n");
+        exit(1);
+    }
+
     /*
      * main loop accepting connections
      */
@@ -1348,8 +1404,10 @@ int main(int argc, char *argv[])
 
     rigctld_socket_close(sock_listen);
     rigctld_client_pool_stop(&client_pool);
+    rigctld_guard_stop();
 
     mutex_rigctld(1);
+    rigctld_guard_before_close(my_rig, 1);
     rigctld_close_rig();
     mutex_rigctld(0);
 
@@ -1426,6 +1484,7 @@ void *handle_socket(void *arg)
     int my_client_id = handle_data_arg->client_id;
     int my_client_slot = handle_data_arg->client_slot;
     unsigned int clients;
+    int transmits;
 
     if (rigctld_socket_set_timeouts(handle_data_arg->sock,
                                     auth_timeout_active
@@ -1678,7 +1737,10 @@ void *handle_socket(void *arg)
 
 handle_exit:
     mutex_rigctld(1);
+    transmits = rigctld_stream_registry_client_transmits(&g_stream_registry,
+                my_client_id);
     rigctld_stream_registry_close_by_client(&g_stream_registry, my_client_id);
+    rigctld_guard_client_gone(my_rig, my_client_id, transmits);
     mutex_rigctld(0);
     rigctld_client_detach_socket(&client_pool,
                                  handle_data_arg->client_slot);
@@ -1781,6 +1843,11 @@ static void usage(FILE *fout)
             "      --stream-source-id=N      stream source ID stamped on every stream\n"
             "                                packet (0-65535; -1 = derive from static\n"
             "                                configuration, the default; 0 = unset)\n"
+            "      --guard                   refuse raw, memory, Morse and set-up commands;\n"
+            "                                unkey when the client that keyed goes\n"
+            "      --refuse-modes=MODE[,...] never select these modes for a client\n"
+            "      --max-tx=SECONDS          unkey after so long a transmission\n"
+            "                                (0-3600, default 0 = no limit)\n"
             "  -h, --help                    display this help and exit\n"
             "  -V, --version                 output version information and exit\n\n",
             portno,

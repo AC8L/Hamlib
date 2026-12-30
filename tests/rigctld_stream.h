@@ -241,6 +241,10 @@ int rigctld_stream_registry_close_by_client(struct rigctld_stream_registry *reg,
  * Returns the number of streams closed. */
 int rigctld_stream_registry_close_all(struct rigctld_stream_registry *reg);
 
+/* Whether a client has a transmit stream that is still open. */
+int rigctld_stream_registry_client_transmits(
+    struct rigctld_stream_registry *reg, int client_id);
+
 /* Count active streams in the registry. */
 int rigctld_stream_registry_count(struct rigctld_stream_registry *reg);
 
