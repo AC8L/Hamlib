@@ -2032,7 +2032,7 @@ int HAMLIB_API rig_stream_read(RIG *rig,
         }
 
         ret = ops->stream_read(rig, stream, buffer, buffer_size,
-                                     bytes_read, timeout_ms, info);
+                               bytes_read, timeout_ms, info);
 
         /* Muted: consume as usual but hand back silence. */
         if (ret == RIG_OK && stream->muted && *bytes_read > 0)
@@ -2731,7 +2731,7 @@ int HAMLIB_API rig_stream_write(RIG *rig,
     if (ops->stream_write)
     {
         ret = ops->stream_write(rig, stream, buffer, buffer_size,
-                                      bytes_written, timeout_ms, info);
+                                bytes_written, timeout_ms, info);
 
         if (owner && info && (*bytes_written || (!buffer_size && ret == RIG_OK)))
         {

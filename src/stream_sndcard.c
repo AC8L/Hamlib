@@ -63,6 +63,8 @@
 /* Pause before asking again when a wait said "ready" and nothing was */
 #define SNDCARD_RETRY_MS          2
 #define SNDCARD_IDLE_MS           10
+/* Tries, SNDCARD_IDLE_MS apart, to resume a device that is not ready yet */
+#define SNDCARD_RESUME_TRIES      10
 
 #define NS_PER_MS   1000000LL
 #define NS_PER_SEC  1000000000LL
@@ -145,13 +147,19 @@ static int pcm_retry(int err)
 /* Frames ready to read or to write, or a negative ALSA error */
 static snd_pcm_sframes_t pcm_avail(snd_pcm_t *pcm)
 {
-    /* Of a device that is gone, some plugins still report the last count. */
-    if (snd_pcm_state(pcm) == SND_PCM_STATE_DISCONNECTED)
+    /* Of a device that is gone or suspended, the last count is still
+     * reported. */
+    switch (snd_pcm_state(pcm))
     {
+    case SND_PCM_STATE_DISCONNECTED:
         return -ENODEV;
-    }
 
-    return snd_pcm_avail_update(pcm);
+    case SND_PCM_STATE_SUSPENDED:
+        return -ESTRPIPE;
+
+    default:
+        return snd_pcm_avail_update(pcm);
+    }
 }
 
 
@@ -432,12 +440,37 @@ static enum stream_tx_wait_result playback_wait_locked(struct sndcard_stream
 }
 
 
-/* The device ran dry. Reports it when audio was still due, which is not so
- * at the end of a marked burst, in a drain, a pause or a mute. next_index is
- * the first sample not played. */
-static int playback_recover(struct sndcard_stream *ss, uint64_t next_index)
+/* Let a suspended device play on with the audio it holds. Returns 0, or a
+ * negative ALSA error when it cannot and has to be prepared. */
+static int playback_resume(struct sndcard_stream *ss)
+{
+    int err = snd_pcm_resume(ss->pcm);
+
+    for (int i = 1; i < SNDCARD_RESUME_TRIES && err == -EAGAIN
+            && !sndcard_stopped(ss); i++)
+    {
+        nap_ms(SNDCARD_IDLE_MS);
+        err = snd_pcm_resume(ss->pcm);
+    }
+
+    return err;
+}
+
+
+/* The device stopped with err: suspended with the system, or run dry. A
+ * suspended one is resumed if it can be. Otherwise start afresh, and report
+ * an underrun when audio was still due, which is not so at the end of a
+ * marked burst, in a drain, a pause or a mute. next_index is the first sample
+ * not played. */
+static int playback_recover(struct sndcard_stream *ss, int err,
+                            uint64_t next_index)
 {
     struct rig_stream *stream = ss->stream;
+
+    if (err == -ESTRPIPE && playback_resume(ss) == 0)
+    {
+        return 0;
+    }
 
     pthread_mutex_lock(&stream->ringbuf.lock);
     int due = ss->in_audio && !ss->drainers && !stream->paused
@@ -538,7 +571,7 @@ static int playback_write(struct sndcard_stream *ss, size_t frames,
 
         if (pcm_stopped(err))
         {
-            err = playback_recover(ss, first_index + done);
+            err = playback_recover(ss, err, first_index + done);
         }
 
         if (err < 0)
@@ -566,7 +599,7 @@ static void *sndcard_playback_thread(void *arg)
 
         if (pcm_stopped(err))
         {
-            err = playback_recover(ss, next_index);
+            err = playback_recover(ss, err, next_index);
             avail = 0;
         }
         else if (pcm_retry(err))
@@ -704,6 +737,7 @@ static int sndcard_configure(struct sndcard_stream *ss, const char *name,
                                   : SNDCARD_PLAYBACK_PERIODS);
     snd_pcm_hw_params_t *hw;
     snd_pcm_sw_params_t *sw;
+    snd_pcm_uframes_t boundary;
     int err;
 
     snd_pcm_hw_params_alloca(&hw);
@@ -741,6 +775,20 @@ static int sndcard_configure(struct sndcard_stream *ss, const char *name,
     TRY("wakeup level", snd_pcm_sw_params_set_avail_min(ss->pcm, sw, period));
     TRY("start level", snd_pcm_sw_params_set_start_threshold(ss->pcm, sw,
             is_rx ? 1 : buffer / 2));
+
+    /* A device that runs dry goes on over its ring until it is stopped, up to
+     * a period later. A silence size of the boundary clears what has been
+     * played, so that this is silence and not old audio, sent while the radio
+     * is still keyed. The device still stops, and reports it. */
+    if (!is_rx)
+    {
+        TRY("boundary", snd_pcm_sw_params_get_boundary(sw, &boundary));
+        TRY("silence threshold",
+            snd_pcm_sw_params_set_silence_threshold(ss->pcm, sw, 0));
+        TRY("silence size",
+            snd_pcm_sw_params_set_silence_size(ss->pcm, sw, boundary));
+    }
+
     TRY("software parameters", snd_pcm_sw_params(ss->pcm, sw));
 
     if (is_rx)

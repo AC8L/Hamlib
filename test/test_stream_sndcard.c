@@ -117,7 +117,7 @@ static void test_not_installed_without_names(void)
 #ifdef HAVE_ALSA
 
 /* ------------------------------------------------------------------ */
-/* Device faults. The library's calls of snd_pcm_avail_update() come   */
+/* Device faults. The library's calls of these snd_pcm_ functions come */
 /* here, because the program's symbols go before a shared library's.   */
 /* ------------------------------------------------------------------ */
 
@@ -125,12 +125,23 @@ static _Atomic int fault_capture;       /* Error to return, once */
 static _Atomic int fault_playback;
 static _Atomic int fault_stays;         /* ... or from then on */
 
+/* A system suspend of the playback device, with its buffer full. As with a
+ * sound card in that state, the available frames can still be asked for; a
+ * wait returns at once with the error, and only a resume or a prepare ends
+ * it. */
+static _Atomic int suspended;
+
 snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *pcm)
 {
     static snd_pcm_sframes_t (*real)(snd_pcm_t *);
     _Atomic int *fault = snd_pcm_stream(pcm) == SND_PCM_STREAM_CAPTURE
                          ? &fault_capture : &fault_playback;
     int err = fault_stays ? *fault : atomic_exchange(fault, 0);
+
+    if (suspended && fault == &fault_playback)
+    {
+        return 0;               /* A full device */
+    }
 
     if (err)
     {
@@ -143,6 +154,129 @@ snd_pcm_sframes_t snd_pcm_avail_update(snd_pcm_t *pcm)
     }
 
     return real(pcm);
+}
+
+
+static _Atomic int resume_again;        /* -EAGAIN this many times first */
+static _Atomic int resume_result;
+static _Atomic int resumes;
+static _Atomic int prepares;
+
+snd_pcm_state_t snd_pcm_state(snd_pcm_t *pcm)
+{
+    static snd_pcm_state_t (*real)(snd_pcm_t *);
+
+    if (suspended && snd_pcm_stream(pcm) == SND_PCM_STREAM_PLAYBACK)
+    {
+        return SND_PCM_STATE_SUSPENDED;
+    }
+
+    if (!real)
+    {
+        *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_state");
+    }
+
+    return real(pcm);
+}
+
+
+int snd_pcm_wait(snd_pcm_t *pcm, int timeout)
+{
+    static int (*real)(snd_pcm_t *, int);
+
+    if (suspended && snd_pcm_stream(pcm) == SND_PCM_STREAM_PLAYBACK)
+    {
+        return -ESTRPIPE;
+    }
+
+    if (!real)
+    {
+        *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_wait");
+    }
+
+    return real(pcm, timeout);
+}
+
+
+snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buffer,
+                                 snd_pcm_uframes_t size)
+{
+    static snd_pcm_sframes_t (*real)(snd_pcm_t *, const void *,
+                                     snd_pcm_uframes_t);
+
+    if (suspended)
+    {
+        return -ESTRPIPE;
+    }
+
+    if (!real)
+    {
+        *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_writei");
+    }
+
+    return real(pcm, buffer, size);
+}
+
+
+int snd_pcm_resume(snd_pcm_t *pcm)
+{
+    (void)pcm;
+    resumes++;
+
+    if (resume_again > 0)
+    {
+        resume_again--;
+        return -EAGAIN;
+    }
+
+    if (resume_result == 0)
+    {
+        suspended = 0;
+    }
+
+    return resume_result;
+}
+
+
+int snd_pcm_prepare(snd_pcm_t *pcm)
+{
+    static int (*real)(snd_pcm_t *);
+
+    if (snd_pcm_stream(pcm) == SND_PCM_STREAM_PLAYBACK)
+    {
+        prepares++;
+        suspended = 0;
+    }
+
+    if (!real)
+    {
+        *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_prepare");
+    }
+
+    return real(pcm);
+}
+
+
+/* The software parameters given to the last device that was opened */
+static snd_pcm_uframes_t sw_boundary, sw_silence_size, sw_silence_threshold;
+static snd_pcm_uframes_t sw_start, sw_stop;
+
+int snd_pcm_sw_params(snd_pcm_t *pcm, snd_pcm_sw_params_t *params)
+{
+    static int (*real)(snd_pcm_t *, snd_pcm_sw_params_t *);
+
+    snd_pcm_sw_params_get_boundary(params, &sw_boundary);
+    snd_pcm_sw_params_get_silence_size(params, &sw_silence_size);
+    snd_pcm_sw_params_get_silence_threshold(params, &sw_silence_threshold);
+    snd_pcm_sw_params_get_start_threshold(params, &sw_start);
+    snd_pcm_sw_params_get_stop_threshold(params, &sw_stop);
+
+    if (!real)
+    {
+        *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_sw_params");
+    }
+
+    return real(pcm, params);
 }
 
 
@@ -390,8 +524,42 @@ static void test_capture_overrun_is_accounted(void)
     read_for(rig, stream, 2, 100, NULL);
 
     fault_capture = -EPIPE;
-    read_for(rig, stream, 2, 300, &flags);
 
+    /* The reads up to the lost audio, then the first one behind it */
+    struct rig_stream_time_anchor anchor;
+    struct rig_stream_read_info info;
+    int16_t audio[480];
+    size_t n;
+    int lost_seen = 0, next_seen = 0;
+
+    for (int i = 0; i < 100 && !next_seen; i++)
+    {
+        TEST_ASSERT(rig_stream_read(rig, stream, audio, sizeof(audio), &n, 200,
+                                    &info) == RIG_OK);
+        flags |= info.drop_flags;
+
+        if (!lost_seen && (info.drop_flags & RIG_STREAM_DROP_OVERRUN))
+        {
+            lost_seen = 1;
+            TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISCONTINUITY);
+            TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISC_OVERRUN);
+        }
+
+        /* The source's own mark: the newest anchor stands where the audio
+         * goes on, and the read that begins there or behind it has its flag. */
+        if (lost_seen
+                && rig_stream_get_time_anchor(stream, &anchor) == RIG_OK
+                && info.sample_index >= anchor.sample_index)
+        {
+            next_seen = 1;
+            TEST_CHECK(anchor.sample_index > 0);
+            TEST_CHECK(anchor.flags & RIG_STREAM_TIME_FLAG_DISCONTINUITY);
+            TEST_CHECK(info.drop_flags == 0);
+            TEST_CHECK(info.time_flags & RIG_STREAM_TIME_FLAG_DISCONTINUITY);
+        }
+    }
+
+    TEST_CHECK(lost_seen && next_seen);
     TEST_CHECK((flags & RIG_STREAM_DROP_OVERRUN) != 0);
     TEST_CHECK((flags & RIG_STREAM_DROP_CONCEALED) != 0);
     TEST_ASSERT(rig_stream_get_stats(rig, stream, &stats) == RIG_OK);
@@ -523,6 +691,83 @@ static void test_playback_underrun_once(void)
 }
 
 
+/* When it runs dry, a sound card plays silence and not its buffer again. The
+ * null device plays nothing that could be looked at, so this checks what the
+ * device is asked for. It still stops when it is dry, which is how an
+ * underrun is seen, and still starts at half a buffer. */
+static void test_playback_runs_dry_silently(void)
+{
+    rig_stream_t *stream;
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", "null");
+
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &stream) == RIG_OK);
+    TEST_CHECK(sw_boundary > 0);
+    TEST_CHECK_(sw_silence_size == sw_boundary, "silence size %lu",
+                (unsigned long)sw_silence_size);
+    TEST_CHECK(sw_silence_threshold == 0);
+    TEST_CHECK_(sw_start == 8 * 480 / 2, "start %lu", (unsigned long)sw_start);
+    TEST_CHECK_(sw_stop == 8 * 480, "stop %lu", (unsigned long)sw_stop);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+
+    /* There is nothing to play into a capture device. */
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
+    TEST_CHECK(sw_silence_size == 0);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    close_rig(rig);
+}
+
+
+/* After a system suspend the device goes on: by a resume where it can, which
+ * may take several tries, else from a prepare. */
+static void test_playback_suspended(void)
+{
+    static const struct { int again, result, prepared; } cases[] =
+    {
+        { 0, 0, 0 }, { 3, 0, 0 }, { 0, -ENOSYS, 1 }, { 1000000, 0, 1 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        rig_stream_t *tx;
+        struct rig_stream_stats stats;
+        RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
+        TEST_CASE_("case %d", (int)i);
+        TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &tx) == RIG_OK);
+        /* Too short to start the device at once: it still holds audio, and
+         * nothing more is written until it goes on. */
+        write_audio(rig, tx, 1);
+        hl_usleep(20 * 1000);
+
+        resumes = prepares = 0;
+        resume_again = cases[i].again;
+        resume_result = cases[i].result;
+        suspended = 1;
+        int64_t end = now_ms() + 1000;
+
+        while (suspended && now_ms() < end)
+        {
+            hl_usleep(1000);
+        }
+
+        TEST_CHECK_(!suspended, "still suspended after 1 s");
+        TEST_CHECK_(resumes > 0, "never resumed");
+        TEST_CHECK_(resumes <= 20, "%d resumes", (int)resumes);
+        TEST_CHECK_(prepares == cases[i].prepared, "%d prepares",
+                    (int)prepares);
+
+        suspended = 0;
+        write_audio(rig, tx, 5);
+        TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+        TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+        TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
+        TEST_CHECK_((int)stats.underruns == cases[i].prepared, "underruns %u",
+                    stats.underruns);
+        TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+        close_rig(rig);
+    }
+}
+
+
 /* Streams still open are closed with the rig, and none of it takes long. */
 static void test_close_is_prompt(void)
 {
@@ -562,6 +807,8 @@ TEST_LIST =
     { "sndcard_device_gone_fails_the_stream", test_device_gone_fails_the_stream },
     { "sndcard_playback_drain", test_playback_drain },
     { "sndcard_playback_underrun_once", test_playback_underrun_once },
+    { "sndcard_playback_runs_dry_silently", test_playback_runs_dry_silently },
+    { "sndcard_playback_suspended", test_playback_suspended },
     { "sndcard_close_is_prompt", test_close_is_prompt },
 #endif
     { NULL, NULL }

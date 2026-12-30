@@ -38,6 +38,11 @@ rigctld -m 2057 -r /dev/ttyACM0 \
   configuration file (`~/.asoundrc`, `/etc/asound.conf`). `-C` also ends a
   value at a space and after 99 characters. `rig_set_conf()` has none of these
   limits.
+- **`rigctld -C` accepts a token it does not know without an error**, so a
+  misspelt `stream_sndcard_capture`, or a build without ALSA, gives a rigctld
+  that starts cleanly and has no audio. To see what was understood, ask it:
+  `rigctl -m 2 -r 127.0.0.1:4532 1` prints the capabilities, whose stream
+  lines name `AUDIO_RX` and `AUDIO_TX`, each only if its token was taken.
 - The names are read when the rig is opened. Setting a token on an open rig
   changes nothing until the rig is opened again.
 - The devices are opened with the streams, not with the rig.
@@ -65,7 +70,8 @@ What can go wrong, and how it shows:
 |---|---|
 | The device is missing, busy, or cannot do the format | The open returns `-RIG_ENAVAIL`. rigctld keeps the radio open and CAT goes on. |
 | Capture overrun | Silence for the lost audio, `overruns` and `concealed_samples_overrun` in the statistics, a time anchor marked as a discontinuity |
-| Playback underrun | One `UNDERRUN` write-status event and one count in `underruns` for each time the device runs dry. The end of a burst marked with `EOB`, a drain, a pause and a mute are not underruns. |
+| Playback underrun | One `UNDERRUN` write-status event and one count in `underruns` for each time the device runs dry. The end of a burst marked with `EOB`, a drain, a pause and a mute are not underruns. What the device plays before it stops is silence, not old audio. |
+| The computer was suspended | Playing goes on where it stopped if the device can resume. If not, it starts afresh, and audio lost that way is an underrun. |
 | The device goes away (a USB radio unplugged) | The stream fails: reads and writes return `-RIG_EIO`. Close it and open it again. |
 
 `rig_stream_drain()` waits until the device has played everything. Closing a
