@@ -67,50 +67,6 @@ int rig_stream_state_init(struct rig_stream_state **state)
 }
 
 
-/* stream_ops_for() for a caller that holds the state itself: a teardown runs
- * on a state that may already be detached from the rig. */
-static const struct rig_stream_ops *stream_state_ops(struct rig_stream_state
-        *ss, RIG *rig)
-{
-    static const struct rig_stream_ops no_ops;
-
-    if (!ss || !rig || !rig->caps)
-    {
-        return &no_ops;
-    }
-
-    if (ss->fallback_ops)
-    {
-        return ss->fallback_ops;
-    }
-
-    const struct rig_stream_ops ops =
-    {
-        .stream_open = rig->caps->stream_open,
-        .stream_close = rig->caps->stream_close,
-        .stream_read = rig->caps->stream_read,
-        .stream_write = rig->caps->stream_write,
-        .stream_drain = rig->caps->stream_drain,
-        .stream_pause = rig->caps->stream_pause,
-        .stream_resume = rig->caps->stream_resume,
-        .stream_apply_metadata = rig->caps->stream_apply_metadata,
-        .stream_hardware_time = rig->caps->stream_hardware_time,
-    };
-
-    /* rig->caps is constant, so after the first call this only compares and
-     * no thread sees the table change under it. */
-    pthread_mutex_lock(&ss->stream_mutex);
-
-    if (memcmp(&ss->caps_ops, &ops, sizeof(ops)) != 0)
-    {
-        ss->caps_ops = ops;
-    }
-
-    pthread_mutex_unlock(&ss->stream_mutex);
-    return &ss->caps_ops;
-}
-
-
 /* Caller holds stream->ringbuf.lock. Invoke the backend's cooperative
  * cancellation hook at most once on the first terminal transition so late
  * failures cannot touch backend_priv while stream_close() tears it down. */
@@ -169,11 +125,9 @@ static int stream_teardown(struct rig_stream_state *ss,
 
     int ret = RIG_OK;
 
-    const struct rig_stream_ops *ops = stream_state_ops(ss, stream->rig);
-
-    if (ops->stream_close)
+    if (stream->rig && STREAM_OP(stream->rig, stream_close))
     {
-        ret = ops->stream_close(stream->rig, stream);
+        ret = STREAM_OP(stream->rig, stream_close)(stream->rig, stream);
     }
 
     stream_ringbuf_destroy(&stream->ringbuf);
@@ -333,9 +287,11 @@ static struct rig_stream_state *get_stream_state(RIG *rig)
 }
 
 
-const struct rig_stream_ops *stream_ops_for(RIG *rig)
+const struct rig_stream_ops *stream_fallback_ops(RIG *rig)
 {
-    return stream_state_ops(get_stream_state(rig), rig);
+    const struct rig_stream_state *ss = get_stream_state(rig);
+
+    return ss ? ss->fallback_ops : NULL;
 }
 
 
@@ -1299,15 +1255,7 @@ int HAMLIB_API rig_stream_open(RIG *rig,
         return -RIG_EINVAL;
     }
 
-    if (!get_stream_state(rig))
-    {
-        rig_debug(RIG_DEBUG_ERR, "%s: no stream state on rig\n", __func__);
-        return -RIG_EINVAL;
-    }
-
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (!ops->stream_open || !ops->stream_close)
+    if (!STREAM_OP(rig, stream_open) || !STREAM_OP(rig, stream_close))
     {
         rig_debug(RIG_DEBUG_ERR, "%s: streaming requires open and close hooks\n",
                   __func__);
@@ -1424,6 +1372,12 @@ int HAMLIB_API rig_stream_open(RIG *rig,
     }
 
     struct rig_stream_state *ss = get_stream_state(rig);
+
+    if (!ss)
+    {
+        rig_debug(RIG_DEBUG_ERR, "%s: no stream state on rig\n", __func__);
+        return -RIG_EINVAL;
+    }
 
     pthread_mutex_lock(&ss->stream_mutex);
 
@@ -1561,7 +1515,7 @@ int HAMLIB_API rig_stream_open(RIG *rig,
     ss->streams[config->type][slot] = s;
     pthread_mutex_unlock(&ss->stream_mutex);
 
-    int ret = ops->stream_open(rig, s);
+    int ret = STREAM_OP(rig, stream_open)(rig, s);
 
     if (ret != RIG_OK)
     {
@@ -2019,9 +1973,7 @@ int HAMLIB_API rig_stream_read(RIG *rig,
     int ret;
 
     /* Use backend hook if available */
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_read)
+    if (STREAM_OP(rig, stream_read))
     {
         /* Paused: don't deliver data, leave stream intact */
         if (stream->paused)
@@ -2031,8 +1983,8 @@ int HAMLIB_API rig_stream_read(RIG *rig,
             goto out;
         }
 
-        ret = ops->stream_read(rig, stream, buffer, buffer_size,
-                               bytes_read, timeout_ms, info);
+        ret = STREAM_OP(rig, stream_read)(rig, stream, buffer, buffer_size,
+                                          bytes_read, timeout_ms, info);
 
         /* Muted: consume as usual but hand back silence. */
         if (ret == RIG_OK && stream->muted && *bytes_read > 0)
@@ -2726,12 +2678,10 @@ int HAMLIB_API rig_stream_write(RIG *rig,
         }
     }
 
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_write)
+    if (STREAM_OP(rig, stream_write))
     {
-        ret = ops->stream_write(rig, stream, buffer, buffer_size,
-                                bytes_written, timeout_ms, info);
+        ret = STREAM_OP(rig, stream_write)(rig, stream, buffer, buffer_size,
+                                           bytes_written, timeout_ms, info);
 
         if (owner && info && (*bytes_written || (!buffer_size && ret == RIG_OK)))
         {
@@ -2971,10 +2921,8 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
     struct timespec start;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
     if (stream_type_is_tx(stream->type) && !stream->is_codec
-            && !ops->stream_write)
+            && !STREAM_OP(rig, stream_write))
     {
         if (finish)
         {
@@ -3036,7 +2984,7 @@ static int stream_drain(RIG *rig, rig_stream_t *stream, int timeout_ms,
 
     int (*drain)(RIG *, struct rig_stream *, int) =
         !finish && stream->tx_drain_passive ? stream->tx_drain_passive
-        : ops->stream_drain;
+        : STREAM_OP(rig, stream_drain);
 
     if (drain)
     {
@@ -3132,11 +3080,9 @@ int HAMLIB_API rig_stream_get_hardware_time(RIG *rig, rig_stream_t *stream,
 
     int ret;
 
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_hardware_time)
+    if (STREAM_OP(rig, stream_hardware_time))
     {
-        ret = ops->stream_hardware_time(rig, stream, now);
+        ret = STREAM_OP(rig, stream_hardware_time)(rig, stream, now);
         goto out;
     }
 
@@ -3712,11 +3658,9 @@ int HAMLIB_API rig_stream_pause(RIG *rig, rig_stream_t *stream)
      * keeps sending. */
     int ret = RIG_OK;
 
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_pause)
+    if (STREAM_OP(rig, stream_pause))
     {
-        ret = ops->stream_pause(rig, stream);
+        ret = STREAM_OP(rig, stream_pause)(rig, stream);
     }
 
     if (ret == RIG_OK)
@@ -3760,11 +3704,9 @@ int HAMLIB_API rig_stream_resume(RIG *rig, rig_stream_t *stream)
 
     int ret = RIG_OK;
 
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_resume)
+    if (STREAM_OP(rig, stream_resume))
     {
-        ret = ops->stream_resume(rig, stream);
+        ret = STREAM_OP(rig, stream_resume)(rig, stream);
     }
 
     if (ret == RIG_OK)
@@ -3997,11 +3939,9 @@ int HAMLIB_API rig_stream_write_metadata(RIG *rig,
     int ret = RIG_OK;
 
     /* If backend has a metadata_apply hook, use it for timed commands */
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
-
-    if (ops->stream_apply_metadata)
+    if (STREAM_OP(rig, stream_apply_metadata))
     {
-        ret = ops->stream_apply_metadata(rig, stream, meta);
+        ret = STREAM_OP(rig, stream_apply_metadata)(rig, stream, meta);
         goto out;
     }
 

@@ -210,19 +210,21 @@ static const struct confparams frontend_cfg_params[] =
         "built-in default",
         "0", RIG_CONF_NUMERIC, { .n = {0, 3600, 1}}
     },
-#ifdef HAVE_ALSA
+#ifdef HAVE_STREAM_SNDCARD
     {
         TOK_STREAM_SNDCARD_CAPTURE, "stream_sndcard_capture",
         "Sound card capture device for the audio_rx stream",
-        "ALSA PCM name, read at rig_open; used only for a rig whose driver "
-        "has no streams",
+        "Name of the sound device as the system's sound interface knows it; "
+        "%XX stands for one character (%20 a space, %2C a comma); "
+        "read at rig_open; used only for a rig whose driver has no streams",
         "", RIG_CONF_STRING,
     },
     {
         TOK_STREAM_SNDCARD_PLAYBACK, "stream_sndcard_playback",
         "Sound card playback device for the audio_tx stream",
-        "ALSA PCM name, read at rig_open; used only for a rig whose driver "
-        "has no streams",
+        "Name of the sound device as the system's sound interface knows it; "
+        "%XX stands for one character (%20 a space, %2C a comma); "
+        "read at rig_open; used only for a rig whose driver has no streams",
         "", RIG_CONF_STRING,
     },
 #endif
@@ -750,7 +752,7 @@ static int frontend_set_conf(RIG *rig, hamlib_token_t token, const char *val)
         SNPRINTF(rs->device_id, sizeof(rs->device_id), "%s", val);
         break;
 
-#ifdef HAVE_ALSA
+#ifdef HAVE_STREAM_SNDCARD
 
     case TOK_STREAM_SNDCARD_CAPTURE:
         if (strlen(val) >= sizeof(rs->stream_sndcard_capture))
@@ -1290,7 +1292,7 @@ static int frontend_get_conf2(RIG *rig, hamlib_token_t token, char *val,
         SNPRINTF(val, val_len, "%s", rs->device_id);
         break;
 
-#ifdef HAVE_ALSA
+#ifdef HAVE_STREAM_SNDCARD
 
     case TOK_STREAM_SNDCARD_CAPTURE:
         SNPRINTF(val, val_len, "%s", rs->stream_sndcard_capture);

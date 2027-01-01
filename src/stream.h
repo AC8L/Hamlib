@@ -256,10 +256,6 @@ struct rig_stream_state
      * rig->caps->stream_caps. */
     struct rig_stream_caps *session_caps;
 
-    /* The model's own callbacks, copied from rig->caps by stream_ops_for()
-     * (protected by stream_mutex). */
-    struct rig_stream_ops caps_ops;
-
     /* Callbacks of a stream source that stands in for a driver without
      * streams, used in place of the model's. NULL (the default): the model's.
      * Set before rig_open() returns and constant from then on. */
@@ -275,11 +271,15 @@ int rig_stream_state_init(struct rig_stream_state **state);
 /* Free stream state and close any open streams. */
 void rig_stream_state_cleanup(struct rig_stream_state *state);
 
-/* The callbacks that serve this rig's streams: the fallback source's when the
- * rig has one, else the model's. Everything that calls or tests a stream
- * callback asks here, never rig->caps. Never NULL; a rig without stream state
- * (not open) gets a table with no callbacks. Takes stream_mutex. */
-const struct rig_stream_ops *stream_ops_for(RIG *rig);
+/* The callbacks of this rig's fallback source; NULL when it has none, as
+ * every model with streams of its own and every rig that is not open. */
+const struct rig_stream_ops *stream_fallback_ops(RIG *rig);
+
+/* The callback `op` that serves this rig's streams: the fallback source's when
+ * the rig has one, else the model's. Everything that calls or tests a stream
+ * callback asks here, never rig->caps alone. Evaluates `rig` twice. */
+#define STREAM_OP(rig, op) \
+    (stream_fallback_ops(rig) ? stream_fallback_ops(rig)->op : (rig)->caps->op)
 
 /* Publish the capabilities this session can actually serve, replacing the
  * model declaration as the input rig_stream_caps_at() derives from. A backend

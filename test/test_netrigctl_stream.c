@@ -4925,6 +4925,7 @@ struct tone_front
     const char *dcs;        /* "23 25 26" */
     int hide_get_freq;      /* report has_get_freq=0; atomic */
     int vfo_ops_override;   /* positive: advertise mask, negative: omit; atomic */
+    const char *parm_gran_override; /* custom parm_gran= value when non-NULL */
     int stop;
 };
 
@@ -4938,7 +4939,7 @@ static int tone_front_stopped(struct tone_front *front)
 static int tone_front_send_line(struct tone_front *front, int sock,
                                 const char *line, size_t len)
 {
-    char rewritten[512];
+    char rewritten[3200];
     int n = -1;
 
     if (len > 11 && memcmp(line, "ctcss_list=", 11) == 0)
@@ -4948,6 +4949,12 @@ static int tone_front_send_line(struct tone_front *front, int sock,
     else if (len > 9 && memcmp(line, "dcs_list=", 9) == 0)
     {
         n = snprintf(rewritten, sizeof(rewritten), "dcs_list=%s\n", front->dcs);
+    }
+    else if (len > 10 && memcmp(line, "parm_gran=", 10) == 0
+             && front->parm_gran_override != NULL)
+    {
+        n = snprintf(rewritten, sizeof(rewritten), "parm_gran=%s\n",
+                     front->parm_gran_override);
     }
     else if (len > 13 && memcmp(line, "has_get_freq=", 13) == 0
              && __atomic_load_n(&front->hide_get_freq, __ATOMIC_ACQUIRE))
@@ -5394,12 +5401,136 @@ void test_reopen_discards_omitted_vfo_operations(void)
     stop_rigctld(&proc);
 }
 
+/* A dump_state parm_gran line longer than 1024 bytes (such as the IC-7300's
+ * 1111-byte reply from rigctld 4.7.2) must not be truncated mid-entry into a
+ * protocol error on rig_open(). */
+void test_long_parm_gran_dump_state(void)
+{
+    static const rig_model_t models[] = { RIG_MODEL_NETRIGCTL, RIG_MODEL_QUISK };
+    struct rigctld_proc proc = {0};
+    struct tone_front front;
+    char long_gran[3072];
+    size_t pos = 0;
+    int last_int_idx = -1;
+
+    for (int idx = 0; idx < RIG_SETTING_MAX && pos + 48 < sizeof(long_gran); idx++)
+    {
+        setting_t s = rig_idx2setting(idx);
+
+        if (RIG_PARM_IS_STRING(s))
+        {
+            continue;
+        }
+
+        if (pos > 0)
+        {
+            long_gran[pos++] = ';';
+        }
+
+        if (RIG_PARM_IS_FLOAT(s))
+        {
+            pos += (size_t)snprintf(long_gran + pos, sizeof(long_gran) - pos,
+                                    "%d=0.000000,1.000000,0.010000", idx);
+        }
+        else
+        {
+            pos += (size_t)snprintf(long_gran + pos, sizeof(long_gran) - pos,
+                                    "%d=0000000000,0000000100,0000000001", idx);
+            last_int_idx = idx;
+        }
+    }
+
+    TEST_ASSERT(pos > 1100 && last_int_idx >= 0);
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    if (tone_front_start(&front, proc.port, "100.0 123.0", "23 25 26") < 0)
+    {
+        TEST_CHECK_(0, "could not start the tone front");
+        stop_rigctld(&proc);
+        return;
+    }
+
+    front.parm_gran_override = long_gran;
+
+    for (size_t i = 0; i < sizeof(models) / sizeof(models[0]); i++)
+    {
+        RIG *rig = open_model(models[i], front.port);
+        TEST_CHECK_(rig != NULL,
+                    "model %u failed to open with %zu-byte parm_gran line",
+                    (unsigned)models[i], pos);
+
+        if (rig)
+        {
+            /* Verify an entry past byte 1024 was parsed intact */
+            TEST_CHECK(STATE(rig)->parm_gran[last_int_idx].max.i == 100);
+            rig_close(rig);
+            rig_cleanup(rig);
+        }
+    }
+
+    tone_front_stop(&front);
+    stop_rigctld(&proc);
+}
+
+/* Closing an idle TX stream must wake rig_stream_net_rx_thread() promptly
+ * rather than waiting out the remaining ~850 ms of its 1-second select(). */
+void test_idle_tx_close_wakes_promptly(void)
+{
+    struct rigctld_proc proc = {0};
+
+    if (start_rigctld(&proc) < 0)
+    {
+        TEST_CHECK_(0, "could not start rigctld");
+        return;
+    }
+
+    RIG *rig = open_model(RIG_MODEL_NETRIGCTL, proc.port);
+    TEST_ASSERT(rig != NULL);
+
+    struct rig_stream_config *cfg = rig_stream_config_alloc();
+    TEST_ASSERT(cfg != NULL);
+    cfg->type = RIG_STREAM_TYPE_AUDIO_TX;
+    cfg->format = RIG_STREAM_FORMAT_PCM_S16;
+    cfg->sample_rate = 48000;
+    cfg->channels = 1;
+
+    rig_stream_t *stream = NULL;
+    TEST_ASSERT(rig_stream_open(rig, cfg, &stream) == RIG_OK);
+    TEST_ASSERT(stream != NULL);
+
+    /* Let rx_thread settle inside its 1-second wait_readable() */
+    usleep(150000);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000L
+                      + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
+    TEST_CHECK_(elapsed_ms < 400,
+                "idle TX stream close took %ld ms (expected prompt wakeup)",
+                elapsed_ms);
+
+    rig_stream_config_free(cfg);
+    rig_close(rig);
+    rig_cleanup(rig);
+    stop_rigctld(&proc);
+}
+
 TEST_LIST =
 {
     {
         "immediate_disconnect_preserves_daemon",
         test_immediate_disconnect_preserves_daemon
     },
+    { "long_parm_gran_dump_state", test_long_parm_gran_dump_state },
+    { "idle_tx_close_wakes_promptly", test_idle_tx_close_wakes_promptly },
     { "rx_overlong_payload_len_rejected", test_rx_overlong_payload_len_rejected },
     { "each_handle_advertises_its_servers_tones", test_each_handle_advertises_its_servers_tones },
     { "reopen_discards_omitted_vfo_operations", test_reopen_discards_omitted_vfo_operations },

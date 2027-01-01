@@ -1,10 +1,12 @@
 #!/bin/sh
-# System test for the sound card stream source (src/stream_sndcard.c): rigctld
-# serves a model without streams from ALSA's own null and file devices, and
-# rigstreamtest is the client. No sound hardware and no radio are needed.
+# System test for the sound card stream source (src/stream_sndcard.c,
+# src/stream_sndcard_alsa.c): rigctld serves a model without streams from
+# ALSA's own null and file devices, and rigstreamtest is the client. No sound
+# hardware and no radio are needed.
 #
 # Skipped (exit 77) in a build without ALSA and where alsa-lib has no null
-# device.
+# device. Where ALSA's configuration is not in /usr/share/alsa/alsa.conf, the
+# part with the tone is left out and says so.
 #
 # Part of "make check". The programs are taken from the current directory,
 # which is the build tree's tests/, unless RIGCTL, RIGCTLD and RIGSTREAMTEST name them.
@@ -178,21 +180,38 @@ echo "ok: state dump of a network client"
 stream "audio_rx null" -t audio_rx -d 3
 stream "audio_tx null" -t audio_tx -d 3
 
-# A 1 kHz tone, amplitude 0.5, that the file device reads as its capture:
-# one period is 48 samples, doubled 14 times to 16 s of raw S16_LE.
-tone=$(awk 'BEGIN { for (i = 0; i < 48; i++) {
-    v = int(16384 * sin(i * 3.14159265358979 / 24)); if (v < 0) v += 65536
-    printf "\\%03o\\%03o", v % 256, int(v / 256) } }')
-printf "$tone" >"$tmp_dir/tone.raw"
-i=0
+# rigctld cuts a value at a space and a comma; %XX stands for such a character,
+# here for the last one of "null".
+start_server $MODEL 'nul%6C' 'nul%6C'
+stream "audio_rx decoded name" -t audio_rx -d 1
 
-while [ $i -lt 14 ]; do
-    cat "$tmp_dir/tone.raw" "$tmp_dir/tone.raw" >"$tmp_dir/twice"
-    mv "$tmp_dir/twice" "$tmp_dir/tone.raw"
-    i=$((i + 1))
-done
+# peak <file> <bytes to skip>: the largest S16 sample, as a part of full scale
+peak()
+{
+    od -An -v -td2 -j "$2" "$1" | awk '
+        { for (i = 1; i <= NF; i++) { v = $i < 0 ? -$i : $i; if (v > m) m = v } }
+        END { printf "%.3f\n", m / 32768 }'
+}
 
-cat >"$tmp_dir/asound.conf" <<CONF
+# A tone through ALSA's file device, in both directions. The two devices are
+# added to ALSA's own configuration, which has to be named.
+tone_cases()
+{
+    # A 1 kHz tone, amplitude 0.5, that the file device reads as its capture:
+    # one period is 48 samples, doubled 14 times to 16 s of raw S16_LE.
+    tone=$(awk 'BEGIN { for (i = 0; i < 48; i++) {
+        v = int(16384 * sin(i * 3.14159265358979 / 24)); if (v < 0) v += 65536
+        printf "\\%03o\\%03o", v % 256, int(v / 256) } }')
+    printf "$tone" >"$tmp_dir/tone.raw"
+    i=0
+
+    while [ $i -lt 14 ]; do
+        cat "$tmp_dir/tone.raw" "$tmp_dir/tone.raw" >"$tmp_dir/twice"
+        mv "$tmp_dir/twice" "$tmp_dir/tone.raw"
+        i=$((i + 1))
+    done
+
+    cat >"$tmp_dir/asound.conf" <<CONF
 pcm.hamlib_test_tone {
     type file
     slave.pcm "null"
@@ -208,29 +227,30 @@ pcm.hamlib_test_out {
 }
 CONF
 
-ALSA_CONFIG_PATH="/usr/share/alsa/alsa.conf:$tmp_dir/asound.conf"
-export ALSA_CONFIG_PATH
+    ALSA_CONFIG_PATH="$alsa_conf:$tmp_dir/asound.conf"
+    export ALSA_CONFIG_PATH
 
-# peak <file> <bytes to skip>: the largest S16 sample, as a part of full scale
-peak()
-{
-    od -An -v -td2 -j "$2" "$1" | awk '
-        { for (i = 1; i <= NF; i++) { v = $i < 0 ? -$i : $i; if (v > m) m = v } }
-        END { printf "%.3f\n", m / 32768 }'
+    start_server $MODEL hamlib_test_tone hamlib_test_out
+    stream "audio_rx tone" -t audio_rx -d 2 -w "$tmp_dir/rx.wav"
+    level=$(peak "$tmp_dir/rx.wav" 44)
+    awk "BEGIN { exit !($level > 0.4 && $level < 0.6) }" ||
+        fail "tone" "received peak is $level, not 0.5"
+    echo "ok: received peak $level"
+
+    stream "audio_tx file" -t audio_tx -d 2
+    stop_server
+    level=$(peak "$tmp_dir/played.raw" 0)
+    awk "BEGIN { exit !($level > 0.1) }" || fail "tone" "played peak is $level"
+    echo "ok: played peak $level"
 }
 
-start_server $MODEL hamlib_test_tone hamlib_test_out
-stream "audio_rx tone" -t audio_rx -d 2 -w "$tmp_dir/rx.wav"
-level=$(peak "$tmp_dir/rx.wav" 44)
-awk "BEGIN { exit !($level > 0.4 && $level < 0.6) }" ||
-    fail "tone" "received peak is $level, not 0.5"
-echo "ok: received peak $level"
+alsa_conf=/usr/share/alsa/alsa.conf
 
-stream "audio_tx file" -t audio_tx -d 2
-stop_server
-level=$(peak "$tmp_dir/played.raw" 0)
-awk "BEGIN { exit !($level > 0.1) }" || fail "tone" "played peak is $level"
-echo "ok: played peak $level"
+if [ -r "$alsa_conf" ]; then
+    tone_cases
+else
+    echo "skipped: the tone through ALSA's file device: no $alsa_conf here"
+fi
 
 # A device that does not exist: the stream is refused, the radio stays open.
 start_server $MODEL no_such_pcm null

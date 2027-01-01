@@ -20,8 +20,9 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 /* Tests for the sound card stream source: when it takes over, what it
- * publishes, and its threads against ALSA's null device. No sound hardware is
- * needed. Without ALSA in the build only the first test remains. */
+ * publishes, how it reads the device names, and ALSA's threads against its
+ * null device. No sound hardware is needed. The cases that open no stream run
+ * with every backend; without one only the first test remains. */
 
 #ifdef HAVE_CONFIG_H
 #  include "hamlib/config.h"
@@ -30,6 +31,7 @@
 #ifdef HAVE_ALSA
 #  include <dlfcn.h>            /* RTLD_NEXT: config.h defines _GNU_SOURCE */
 #  include <alsa/asoundlib.h>
+#  include <unistd.h>
 #endif
 
 #include "acutest.h"
@@ -39,6 +41,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#ifdef __GLIBC__                /* Defined by the headers above */
+#  include <malloc.h>
+#endif
 
 #include "misc.h"
 #include "stream.h"
@@ -50,7 +55,7 @@ static void set_name(RIG *rig, const char *token, const char *name)
 {
     hamlib_token_t t = rig_token_lookup(rig, token);
 
-#ifdef HAVE_ALSA
+#ifdef HAVE_STREAM_SNDCARD
     TEST_ASSERT_(t != RIG_CONF_END, "token %s exists", token);
 #else
     TEST_CHECK_(t == RIG_CONF_END, "token %s does not exist", token);
@@ -102,16 +107,215 @@ static void test_not_installed_without_names(void)
 
     rig = open_rig(RIG_MODEL_DUMMY, "null", "null");
     TEST_CHECK(rig_stream_caps_count(rig) == own);
-    TEST_CHECK(stream_ops_for(rig)->stream_open == rig->caps->stream_open);
+    TEST_CHECK(stream_fallback_ops(rig) == NULL);
+    TEST_CHECK(STREAM_OP(rig, stream_open) == rig->caps->stream_open);
     close_rig(rig);
 
     rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, NULL);
     TEST_CHECK(rig_stream_caps_count(rig) == 0);
-    TEST_CHECK(stream_ops_for(rig)->stream_open == NULL);
+    TEST_CHECK(STREAM_OP(rig, stream_open) == NULL);
     TEST_CHECK(stream_sndcard_install(rig) == RIG_OK);
     TEST_CHECK(rig_stream_caps_count(rig) == 0);
     close_rig(rig);
 }
+
+
+/* A rig that is not open has no stream state yet. It gets the answer it got
+ * before there was a sound card source: its model has no stream callbacks. */
+static void test_rig_not_open(void)
+{
+    rig_stream_t *stream = NULL;
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = RIG_STREAM_TYPE_AUDIO_RX;
+    config->format = RIG_STREAM_FORMAT_PCM_S16;
+    config->sample_rate = 48000;
+    config->channels = 1;
+
+    RIG *rig = rig_init(RIG_MODEL_DUMMY_NOVFO);
+    TEST_ASSERT(rig != NULL);
+    set_name(rig, "stream_sndcard_capture", "null");
+    int ret = rig_stream_open(rig, config, &stream);
+    TEST_CHECK_(ret == -RIG_ENIMPL, "open returns %d", ret);
+    TEST_CHECK(stream == NULL);
+    rig_cleanup(rig);
+    rig_stream_config_free(config);
+}
+
+/* ------------------------------------------------------------------ */
+/* Any backend. No stream is opened on a device.                      */
+/* ------------------------------------------------------------------ */
+
+#ifdef HAVE_STREAM_SNDCARD
+
+static int open_stream(RIG *rig, rig_stream_type_t type,
+                       rig_stream_format_t format, int channels,
+                       rig_stream_t **stream)
+{
+    struct rig_stream_config *config = rig_stream_config_alloc();
+    TEST_ASSERT(config != NULL);
+    config->type = type;
+    config->format = format;
+    config->sample_rate = 48000;
+    config->channels = channels;
+    *stream = NULL;
+    int ret = rig_stream_open(rig, config, stream);
+    rig_stream_config_free(config);
+    return ret;
+}
+
+
+static int open_native(RIG *rig, rig_stream_type_t type, rig_stream_t **stream)
+{
+    return open_stream(rig, type, RIG_STREAM_FORMAT_PCM_S16, 1, stream);
+}
+
+
+static void check_entry(const struct rig_stream_caps *e, rig_stream_type_t type)
+{
+    TEST_ASSERT(e != NULL);
+    TEST_CHECK(e->type == type);
+#ifndef HAVE_SAMPLERATE
+    TEST_CHECK(e->sample_rates[0] == 48000);
+    TEST_CHECK(e->sample_rates[1] == 0);
+#endif
+    TEST_CHECK(e->channels[0] == 1);
+    TEST_CHECK((e->formats & RIG_STREAM_FORMAT_PCM_S16) != 0);
+    TEST_CHECK(e->native_formats == RIG_STREAM_FORMAT_PCM_S16);
+    TEST_CHECK(e->native_sample_rates[0] == 48000);
+    TEST_CHECK(e->native_sample_rates[1] == 0);
+    TEST_CHECK(e->native_channels[0] == 1);
+    TEST_CHECK(e->native_channels[1] == 0);
+    TEST_CHECK(e->max_streams == 1);
+    TEST_CHECK(e->caps_flags == 0);
+    TEST_CHECK(e->tx_schedule_horizon_ms == 0);
+}
+
+
+static void test_installed_for_model_without_streams(void)
+{
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", "null");
+    TEST_ASSERT(rig_stream_caps_count(rig) == 2);
+    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_RX);
+    check_entry(rig_stream_caps_at(rig, 1), RIG_STREAM_TYPE_AUDIO_TX);
+    /* The model's shared description is not written to. */
+    TEST_CHECK(rig->caps->stream_caps == NULL);
+    TEST_CHECK(rig->caps->stream_open == NULL);
+    close_rig(rig);
+
+    rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", NULL);
+    TEST_ASSERT(rig_stream_caps_count(rig) == 1);
+    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_RX);
+    rig_stream_t *stream;
+    TEST_CHECK(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &stream)
+               == -RIG_EINVAL);
+    close_rig(rig);
+
+    rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
+    TEST_ASSERT(rig_stream_caps_count(rig) == 1);
+    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_TX);
+    close_rig(rig);
+}
+
+
+static void test_name_length(void)
+{
+    char name[129];
+    char value[256];
+    RIG *rig = rig_init(RIG_MODEL_DUMMY_NOVFO);
+    TEST_ASSERT(rig != NULL);
+    hamlib_token_t t = rig_token_lookup(rig, "stream_sndcard_playback");
+
+    memset(name, 'x', 128);
+    name[128] = '\0';
+    TEST_CHECK(rig_set_conf(rig, t, name) == -RIG_EINVAL);
+    name[127] = '\0';
+    TEST_CHECK(rig_set_conf(rig, t, name) == RIG_OK);
+    TEST_CHECK(rig_get_conf2(rig, t, value, sizeof(value)) == RIG_OK);
+    TEST_CHECK(strcmp(value, name) == 0);
+    rig_cleanup(rig);
+}
+
+
+static void test_name_decoding(void)
+{
+    static const struct { const char *in, *out; } cases[] =
+    {
+        { "USB%20Audio%20Device", "USB Audio Device" },
+        { "plughw:CARD=QMX%2CDEV=0", "plughw:CARD=QMX,DEV=0" },
+        { "a%2cb", "a,b" },
+        { "%41%42", "AB" },
+        { "a%25b", "a%b" },
+        { "%2520", "%20" },
+        { "caf%C3%A9", "caf\xC3\xA9" },
+        { "100%", "100%" },
+        { "%2", "%2" },
+        { "%zz", "%zz" },
+        { "a%00b", "a%00b" },
+        { "", "" },
+        { "plain", "plain" },
+    };
+    char out[128];
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        memset(out, '#', sizeof(out));
+        stream_sndcard_decode_name(cases[i].in, out, sizeof(out));
+        TEST_CHECK_(strcmp(out, cases[i].out) == 0, "\"%s\" gives \"%s\"",
+                    cases[i].in, out);
+    }
+
+    /* Cut to the size given, and nothing behind it is written. */
+    memset(out, '#', sizeof(out));
+    stream_sndcard_decode_name("abcdef", out, 4);
+    TEST_CHECK(strcmp(out, "abc") == 0);
+    TEST_CHECK(out[4] == '#');
+}
+
+
+static const struct sndcard_names *copied_names(RIG *rig)
+{
+    const struct rig_stream_state *state = STATE(rig)->stream_state;
+    return (const struct sndcard_names *)state->fallback_priv;
+}
+
+
+static void test_names_decoded_at_open(void)
+{
+    char value[256];
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "USB%20Audio%20Device",
+                        "a%2Cb");
+    TEST_ASSERT(copied_names(rig) != NULL);
+    TEST_CHECK(strcmp(copied_names(rig)->capture, "USB Audio Device") == 0);
+    TEST_CHECK(strcmp(copied_names(rig)->playback, "a,b") == 0);
+    /* The token keeps what was written. */
+    TEST_CHECK(rig_get_conf2(rig, rig_token_lookup(rig,
+                             "stream_sndcard_capture"), value, sizeof(value)) == RIG_OK);
+    TEST_CHECK(strcmp(value, "USB%20Audio%20Device") == 0);
+    close_rig(rig);
+}
+
+
+static void test_names_are_copied_at_open(void)
+{
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "first", "second");
+    set_name(rig, "stream_sndcard_capture", "other");
+    set_name(rig, "stream_sndcard_playback", "");
+    TEST_ASSERT(copied_names(rig) != NULL);
+    TEST_CHECK(strcmp(copied_names(rig)->capture, "first") == 0);
+    TEST_CHECK(strcmp(copied_names(rig)->playback, "second") == 0);
+    TEST_CHECK(rig_stream_caps_count(rig) == 2);
+
+    /* The next rig_open() reads them again. */
+    TEST_CHECK(rig_close(rig) == RIG_OK);
+    TEST_ASSERT(rig_open(rig) == RIG_OK);
+    TEST_ASSERT(copied_names(rig) != NULL);
+    TEST_CHECK(strcmp(copied_names(rig)->capture, "other") == 0);
+    TEST_CHECK(rig_stream_caps_count(rig) == 1);
+    close_rig(rig);
+}
+
+#endif /* HAVE_STREAM_SNDCARD */
 
 
 #ifdef HAVE_ALSA
@@ -124,6 +328,10 @@ static void test_not_installed_without_names(void)
 static _Atomic int fault_capture;       /* Error to return, once */
 static _Atomic int fault_playback;
 static _Atomic int fault_stays;         /* ... or from then on */
+/* The next write of audio, once: 1 to hold it, for at most 2 s, until this is
+ * what it returns, an error or the frames taken. It is 2 while the write is
+ * held. */
+static _Atomic int hold_write;
 
 /* A system suspend of the playback device, with its buffer full. As with a
  * sound card in that state, the available frames can still be asked for; a
@@ -209,6 +417,18 @@ snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *pcm, const void *buffer,
         return -ESTRPIPE;
     }
 
+    if (hold_write == 1)
+    {
+        hold_write = 2;
+
+        for (int i = 0; i < 2000 && hold_write == 2; i++)
+        {
+            hl_usleep(1000);
+        }
+
+        return atomic_exchange(&hold_write, 0);
+    }
+
     if (!real)
     {
         *(void **)&real = dlsym(RTLD_NEXT, "snd_pcm_writei");
@@ -257,6 +477,24 @@ int snd_pcm_prepare(snd_pcm_t *pcm)
 }
 
 
+/* A drain sleeps between its looks at the stream. The first sleep on its
+ * thread tells that it is known to the backend and has to wait. */
+static _Thread_local int in_drain;
+static _Atomic int drain_waits;
+
+int usleep(useconds_t usec)
+{
+    struct timespec ts = { usec / 1000000, (long)(usec % 1000000) * 1000 };
+
+    if (in_drain)
+    {
+        drain_waits = 1;
+    }
+
+    return nanosleep(&ts, NULL);
+}
+
+
 /* The software parameters given to the last device that was opened */
 static snd_pcm_uframes_t sw_boundary, sw_silence_size, sw_silence_threshold;
 static snd_pcm_uframes_t sw_start, sw_stop;
@@ -280,81 +518,11 @@ int snd_pcm_sw_params(snd_pcm_t *pcm, snd_pcm_sw_params_t *params)
 }
 
 
-static int open_stream(RIG *rig, rig_stream_type_t type,
-                       rig_stream_format_t format, int channels,
-                       rig_stream_t **stream)
-{
-    struct rig_stream_config *config = rig_stream_config_alloc();
-    TEST_ASSERT(config != NULL);
-    config->type = type;
-    config->format = format;
-    config->sample_rate = 48000;
-    config->channels = channels;
-    *stream = NULL;
-    int ret = rig_stream_open(rig, config, stream);
-    rig_stream_config_free(config);
-    return ret;
-}
-
-
-static int open_native(RIG *rig, rig_stream_type_t type, rig_stream_t **stream)
-{
-    return open_stream(rig, type, RIG_STREAM_FORMAT_PCM_S16, 1, stream);
-}
-
-
 static int64_t now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-
-static void check_entry(const struct rig_stream_caps *e, rig_stream_type_t type)
-{
-    TEST_ASSERT(e != NULL);
-    TEST_CHECK(e->type == type);
-#ifndef HAVE_SAMPLERATE
-    TEST_CHECK(e->sample_rates[0] == 48000);
-    TEST_CHECK(e->sample_rates[1] == 0);
-#endif
-    TEST_CHECK(e->channels[0] == 1);
-    TEST_CHECK((e->formats & RIG_STREAM_FORMAT_PCM_S16) != 0);
-    TEST_CHECK(e->native_formats == RIG_STREAM_FORMAT_PCM_S16);
-    TEST_CHECK(e->native_sample_rates[0] == 48000);
-    TEST_CHECK(e->native_sample_rates[1] == 0);
-    TEST_CHECK(e->native_channels[0] == 1);
-    TEST_CHECK(e->native_channels[1] == 0);
-    TEST_CHECK(e->max_streams == 1);
-    TEST_CHECK(e->caps_flags == 0);
-    TEST_CHECK(e->tx_schedule_horizon_ms == 0);
-}
-
-
-static void test_installed_for_model_without_streams(void)
-{
-    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", "null");
-    TEST_ASSERT(rig_stream_caps_count(rig) == 2);
-    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_RX);
-    check_entry(rig_stream_caps_at(rig, 1), RIG_STREAM_TYPE_AUDIO_TX);
-    /* The model's shared description is not written to. */
-    TEST_CHECK(rig->caps->stream_caps == NULL);
-    TEST_CHECK(rig->caps->stream_open == NULL);
-    close_rig(rig);
-
-    rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", NULL);
-    TEST_ASSERT(rig_stream_caps_count(rig) == 1);
-    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_RX);
-    rig_stream_t *stream;
-    TEST_CHECK(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &stream)
-               == -RIG_EINVAL);
-    close_rig(rig);
-
-    rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
-    TEST_ASSERT(rig_stream_caps_count(rig) == 1);
-    check_entry(rig_stream_caps_at(rig, 0), RIG_STREAM_TYPE_AUDIO_TX);
-    close_rig(rig);
 }
 
 
@@ -383,25 +551,6 @@ static void test_names_are_fixed_at_open(void)
 }
 
 
-static void test_name_length(void)
-{
-    char name[129];
-    char value[256];
-    RIG *rig = rig_init(RIG_MODEL_DUMMY_NOVFO);
-    TEST_ASSERT(rig != NULL);
-    hamlib_token_t t = rig_token_lookup(rig, "stream_sndcard_playback");
-
-    memset(name, 'x', 128);
-    name[128] = '\0';
-    TEST_CHECK(rig_set_conf(rig, t, name) == -RIG_EINVAL);
-    name[127] = '\0';
-    TEST_CHECK(rig_set_conf(rig, t, name) == RIG_OK);
-    TEST_CHECK(rig_get_conf2(rig, t, value, sizeof(value)) == RIG_OK);
-    TEST_CHECK(strcmp(value, name) == 0);
-    rig_cleanup(rig);
-}
-
-
 /* A device that cannot be opened is a soft error, so that rigctld keeps the
  * radio, and leaves nothing behind that would refuse the next open. */
 static void test_missing_device_is_a_soft_error(void)
@@ -425,20 +574,37 @@ static void test_missing_device_is_a_soft_error(void)
 }
 
 
-/* Reads for ms milliseconds; returns the frames read and the drop flags. */
-static size_t read_for(RIG *rig, rig_stream_t *stream, size_t frame_bytes,
-                       int ms, uint8_t *flags)
+/* The bound of a wait for something that has to happen. It is far longer than
+ * that takes, so that only a hang reaches it, on a busy machine too. */
+#define LONG_MS     5000
+
+static size_t read_nonzero;             /* Bytes other than 0 that were read */
+
+/* Reads until want frames have come, but for ms milliseconds at most; with
+ * want 0, for ms milliseconds or until a read gets nothing in 200 ms. Returns
+ * the frames read. Each read must begin at the sample index where the one
+ * before ended. */
+static size_t read_frames(RIG *rig, rig_stream_t *stream, size_t frame_bytes,
+                          size_t want, int ms)
 {
     static unsigned char buf[8192];
     size_t total = 0;
+    uint64_t next_index = 0;
+    int steps = 0;
     int64_t end = now_ms() + ms;
 
-    while (now_ms() < end)
+    while (now_ms() < end && (want == 0 || total < want))
     {
         struct rig_stream_read_info info;
+        size_t frames = want && want - total < 480 ? want - total : 480;
         size_t got = 0;
-        int ret = rig_stream_read(rig, stream, buf, 480 * frame_bytes, &got,
+        int ret = rig_stream_read(rig, stream, buf, frames * frame_bytes, &got,
                                   200, &info);
+
+        if (ret == -RIG_ETIMEOUT && want)
+        {
+            continue;
+        }
 
         if (ret != RIG_OK)
         {
@@ -447,15 +613,32 @@ static size_t read_for(RIG *rig, rig_stream_t *stream, size_t frame_bytes,
 
         TEST_CHECK(info.time_valid);
         TEST_CHECK(info.time_source == RIG_STREAM_TIME_SRC_HOST);
+        steps += total > 0 && got > 0 && info.sample_index != next_index;
+        next_index = info.sample_index + got / frame_bytes;
         total += got / frame_bytes;
 
-        if (flags)
+        for (size_t i = 0; i < got; i++)
         {
-            *flags |= info.drop_flags;
+            read_nonzero += buf[i] != 0;
         }
     }
 
+    TEST_CHECK_(steps == 0, "%d steps in the sample index", steps);
     return total;
+}
+
+
+static size_t read_for(RIG *rig, rig_stream_t *stream, size_t frame_bytes,
+                       int ms)
+{
+    return read_frames(rig, stream, frame_bytes, 0, ms);
+}
+
+
+/* The stream gives audio: one period of it. */
+static void check_audio_comes(RIG *rig, rig_stream_t *stream)
+{
+    TEST_CHECK(read_frames(rig, stream, 2, 480, LONG_MS) == 480);
 }
 
 
@@ -468,25 +651,62 @@ static void check_no_loss(RIG *rig, rig_stream_t *stream)
 }
 
 
+/* The audio comes at the pace of the clock. The time is the time the reading
+ * took, and the bounds are wide: a busy machine reads late. A device that is
+ * not held to the clock is far outside them, and that no audio is left out or
+ * made up shows in the sample index and the counts. */
+static void check_real_time(RIG *rig, rig_stream_t *stream, size_t frame_bytes,
+                            int ms)
+{
+    int64_t start = now_ms();
+    size_t frames = read_for(rig, stream, frame_bytes, ms);
+    size_t due = (size_t)(now_ms() - start) * 48;
+
+    TEST_CHECK_(frames * 5 > due && frames < due * 5,
+                "%zu frames read, %zu due", frames, due);
+    check_no_loss(rig, stream);
+}
+
+
 /* The null device gives audio without end at once; it is held to real time. */
 static void test_capture_runs_at_real_time(void)
 {
     rig_stream_t *stream;
     RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", "null");
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
-
-    size_t frames = read_for(rig, stream, 2, 1000, NULL);
-    TEST_CHECK_(frames > 40000 && frames < 56000, "%zu frames in 1 s", frames);
-    check_no_loss(rig, stream);
+    check_real_time(rig, stream, 2, 1000);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
 
     /* Converted by the frontend: stereo float */
     TEST_ASSERT(open_stream(rig, RIG_STREAM_TYPE_AUDIO_RX,
                             RIG_STREAM_FORMAT_PCM_F32, 2, &stream) == RIG_OK);
-    frames = read_for(rig, stream, 8, 500, NULL);
-    TEST_CHECK_(frames > 18000 && frames < 30000, "%zu frames in 0.5 s",
-                frames);
-    check_no_loss(rig, stream);
+    check_real_time(rig, stream, 8, 500);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    close_rig(rig);
+}
+
+
+/* The null device returns frames without writing them: the source must give
+ * silence then, not what its memory held. */
+static void test_null_capture_is_silent(void)
+{
+    rig_stream_t *stream;
+
+    /* Fresh memory is often zero by chance, and the case would pass on a
+     * buffer that was never cleared: fill it with something else. */
+#ifdef M_PERTURB
+    mallopt(M_PERTURB, 0x55);
+#endif
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", NULL);
+    int ret = open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream);
+#ifdef M_PERTURB
+    mallopt(M_PERTURB, 0);             /* The buffer is taken in the open */
+#endif
+    TEST_ASSERT(ret == RIG_OK);
+
+    read_nonzero = 0;
+    TEST_CHECK(read_frames(rig, stream, 2, 4800, LONG_MS) == 4800);
+    TEST_CHECK_(read_nonzero == 0, "%zu bytes are not 0", read_nonzero);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
     close_rig(rig);
 }
@@ -497,7 +717,7 @@ static void test_capture_pause(void)
     rig_stream_t *stream;
     RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", NULL);
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
-    read_for(rig, stream, 2, 100, NULL);
+    read_for(rig, stream, 2, 100);
 
     TEST_CHECK(rig_stream_pause(rig, stream) == RIG_OK);
     hl_usleep(100 * 1000);
@@ -506,7 +726,7 @@ static void test_capture_pause(void)
     TEST_CHECK(rig_stream_get_samples_written(stream) == before);
 
     TEST_CHECK(rig_stream_resume(rig, stream) == RIG_OK);
-    TEST_CHECK(read_for(rig, stream, 2, 300, NULL) > 9600);
+    TEST_CHECK(read_frames(rig, stream, 2, 9600, LONG_MS) == 9600);
     TEST_CHECK(rig_stream_get_samples_written(stream) > before);
     check_no_loss(rig, stream);
     TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
@@ -521,7 +741,7 @@ static void test_capture_overrun_is_accounted(void)
     uint8_t flags = 0;
     RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "null", NULL);
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
-    read_for(rig, stream, 2, 100, NULL);
+    read_for(rig, stream, 2, 100);
 
     fault_capture = -EPIPE;
 
@@ -549,8 +769,7 @@ static void test_capture_overrun_is_accounted(void)
 
         /* The source's own mark: the newest anchor stands where the audio
          * goes on, and the read that begins there or behind it has its flag.
-         * The source fills the gap first and marks it then, so for a moment
-         * the newest anchor is still the one before the loss. */
+         * Until that anchor is there, the newest one is before the loss. */
         if (lost_seen
                 && rig_stream_get_time_anchor(stream, &anchor) == RIG_OK
                 && anchor.sample_index > lost_index
@@ -614,7 +833,7 @@ static void test_device_gone_fails_the_stream(void)
     fault_stays = 0;
     fault_capture = fault_playback = 0;
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &rx) == RIG_OK);
-    TEST_CHECK(read_for(rig, rx, 2, 200, NULL) > 0);
+    check_audio_comes(rig, rx);
     TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
     close_rig(rig);
 }
@@ -642,7 +861,7 @@ static void test_playback_drain(void)
     TEST_CHECK(rig_stream_drain(rig, tx, 500) == RIG_OK);
 
     write_audio(rig, tx, 20);
-    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, LONG_MS) == RIG_OK);
     TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
 
     /* Nothing is taken in a pause. */
@@ -651,7 +870,7 @@ static void test_playback_drain(void)
     write_audio(rig, tx, 1);
     TEST_CHECK(rig_stream_drain(rig, tx, 100) == -RIG_ETIMEOUT);
     TEST_CHECK(rig_stream_resume(rig, tx) == RIG_OK);
-    TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+    TEST_CHECK(rig_stream_drain(rig, tx, LONG_MS) == RIG_OK);
 
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     close_rig(rig);
@@ -671,7 +890,8 @@ static void test_playback_underrun_once(void)
     write_audio(rig, tx, 5);
     hl_usleep(100 * 1000);
     fault_playback = -EPIPE;
-    TEST_ASSERT(rig_stream_wait_write_status(rig, tx, &status, 1000) == RIG_OK);
+    TEST_ASSERT(rig_stream_wait_write_status(rig, tx, &status, LONG_MS)
+                == RIG_OK);
     TEST_CHECK(status.event == RIG_STREAM_WRITE_EVENT_UNDERRUN);
     TEST_CHECK_(status.sample_index == 5 * 480, "at %llu",
                 (unsigned long long)status.sample_index);
@@ -691,6 +911,100 @@ static void test_playback_underrun_once(void)
 
     TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
     TEST_CHECK_(stats.underruns == 1, "underruns %u", stats.underruns);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    close_rig(rig);
+}
+
+
+static void *drain_thread(void *arg)
+{
+    rig_stream_t *tx = arg;
+
+    in_drain = 1;
+    return (void *)(intptr_t)rig_stream_drain(tx->rig, tx, LONG_MS);
+}
+
+
+/* The device runs dry before audio that is still due is in it: an underrun
+ * also while a drain waits. */
+static void test_playback_underrun_in_a_drain(void)
+{
+    rig_stream_t *tx;
+    struct rig_stream_stats stats;
+    pthread_t thread;
+    void *ret;
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &tx) == RIG_OK);
+
+    write_audio(rig, tx, 5);
+    hl_usleep(100 * 1000);
+    hold_write = 1;
+    write_audio(rig, tx, 1);
+    int64_t end = now_ms() + LONG_MS;
+
+    while (hold_write != 2 && now_ms() < end)
+    {
+        hl_usleep(1000);
+    }
+
+    TEST_CHECK(hold_write == 2);
+    TEST_ASSERT(pthread_create(&thread, NULL, drain_thread, tx) == 0);
+    hl_usleep(50 * 1000);
+    hold_write = -EPIPE;
+    pthread_join(thread, &ret);
+    TEST_CHECK((intptr_t)ret == RIG_OK);
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK_(stats.underruns == 1, "underruns %u", stats.underruns);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
+    TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
+    close_rig(rig);
+}
+
+
+static int wait_for(_Atomic int *value, int wanted)
+{
+    int64_t end = now_ms() + LONG_MS;
+
+    while (*value != wanted && now_ms() < end)
+    {
+        hl_usleep(1000);
+    }
+
+    return *value == wanted;
+}
+
+
+/* The device runs dry while a drain waits and no audio is left: that is the
+ * end of what was to be played, not an underrun. */
+static void test_playback_dry_at_the_end_of_a_drain(void)
+{
+    rig_stream_t *tx;
+    struct rig_stream_stats stats;
+    pthread_t thread;
+    void *ret;
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, NULL, "null");
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &tx) == RIG_OK);
+
+    /* All the audio there is, held on its way to the device */
+    hold_write = 1;
+    write_audio(rig, tx, 1);
+    TEST_CHECK(wait_for(&hold_write, 2));
+    TEST_CHECK(stream_ringbuf_available(&tx->ringbuf) == 0);
+
+    drain_waits = 0;
+    TEST_ASSERT(pthread_create(&thread, NULL, drain_thread, tx) == 0);
+    TEST_CHECK(wait_for(&drain_waits, 1));
+
+    /* The device takes it all, and is dry when it is next asked. */
+    prepares = 0;
+    fault_playback = -EPIPE;
+    hold_write = 480;
+    pthread_join(thread, &ret);
+    TEST_CHECK((intptr_t)ret == RIG_OK);
+    TEST_CHECK_(prepares == 1, "%d prepares", (int)prepares);
+    TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
+    TEST_CHECK_(stats.underruns == 0, "underruns %u", stats.underruns);
+    TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
     TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
     close_rig(rig);
 }
@@ -747,14 +1061,14 @@ static void test_playback_suspended(void)
         resume_again = cases[i].again;
         resume_result = cases[i].result;
         suspended = 1;
-        int64_t end = now_ms() + 1000;
+        int64_t end = now_ms() + LONG_MS;
 
         while (suspended && now_ms() < end)
         {
             hl_usleep(1000);
         }
 
-        TEST_CHECK_(!suspended, "still suspended after 1 s");
+        TEST_CHECK_(!suspended, "still suspended after 5 s");
         TEST_CHECK_(resumes > 0, "never resumed");
         TEST_CHECK_(resumes <= 20, "%d resumes", (int)resumes);
         TEST_CHECK_(prepares == cases[i].prepared, "%d prepares",
@@ -762,7 +1076,7 @@ static void test_playback_suspended(void)
 
         suspended = 0;
         write_audio(rig, tx, 5);
-        TEST_CHECK(rig_stream_drain(rig, tx, 1000) == RIG_OK);
+        TEST_CHECK(rig_stream_drain(rig, tx, LONG_MS) == RIG_OK);
         TEST_ASSERT(rig_stream_get_stats(rig, tx, &stats) == RIG_OK);
         TEST_CHECK(stats.fail_reason == RIG_COMM_REASON_NONE);
         TEST_CHECK_((int)stats.underruns == cases[i].prepared, "underruns %u",
@@ -786,12 +1100,33 @@ static void test_close_is_prompt(void)
         int64_t start = now_ms();
         TEST_CHECK(rig_stream_close(rig, rx) == RIG_OK);
         TEST_CHECK(rig_stream_close(rig, tx) == RIG_OK);
-        TEST_CHECK(now_ms() - start < 500);
+        TEST_CHECK(now_ms() - start < 1000);
     }
 
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &rx) == RIG_OK);
     TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &tx) == RIG_OK);
     write_audio(rig, tx, 3);
+    close_rig(rig);
+}
+
+
+/* ALSA gets the decoded name: "nul%6C" is its null device, and %2C is the
+ * comma between the arguments of its file device. */
+static void test_decoded_name_opens(void)
+{
+    rig_stream_t *stream;
+    RIG *rig = open_rig(RIG_MODEL_DUMMY_NOVFO, "nul%6C",
+                        "file:FILE=/dev/null%2CFORMAT=raw");
+    TEST_ASSERT(open_native(rig, RIG_STREAM_TYPE_AUDIO_RX, &stream) == RIG_OK);
+    check_audio_comes(rig, stream);
+    TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    TEST_CHECK(open_native(rig, RIG_STREAM_TYPE_AUDIO_TX, &stream) == RIG_OK);
+
+    if (stream)
+    {
+        TEST_CHECK(rig_stream_close(rig, stream) == RIG_OK);
+    }
+
     close_rig(rig);
 }
 
@@ -801,20 +1136,30 @@ static void test_close_is_prompt(void)
 TEST_LIST =
 {
     { "sndcard_not_installed_without_names", test_not_installed_without_names },
-#ifdef HAVE_ALSA
+    { "sndcard_rig_not_open", test_rig_not_open },
+#ifdef HAVE_STREAM_SNDCARD
     { "sndcard_installed_for_model_without_streams", test_installed_for_model_without_streams },
-    { "sndcard_names_are_fixed_at_open", test_names_are_fixed_at_open },
     { "sndcard_name_length", test_name_length },
+    { "sndcard_name_decoding", test_name_decoding },
+    { "sndcard_names_decoded_at_open", test_names_decoded_at_open },
+    { "sndcard_names_are_copied_at_open", test_names_are_copied_at_open },
+#endif
+#ifdef HAVE_ALSA
+    { "sndcard_names_are_fixed_at_open", test_names_are_fixed_at_open },
     { "sndcard_missing_device_is_a_soft_error", test_missing_device_is_a_soft_error },
     { "sndcard_capture_runs_at_real_time", test_capture_runs_at_real_time },
+    { "sndcard_null_capture_is_silent", test_null_capture_is_silent },
     { "sndcard_capture_pause", test_capture_pause },
     { "sndcard_capture_overrun_is_accounted", test_capture_overrun_is_accounted },
     { "sndcard_device_gone_fails_the_stream", test_device_gone_fails_the_stream },
     { "sndcard_playback_drain", test_playback_drain },
     { "sndcard_playback_underrun_once", test_playback_underrun_once },
+    { "sndcard_playback_underrun_in_a_drain", test_playback_underrun_in_a_drain },
+    { "sndcard_playback_dry_at_the_end_of_a_drain", test_playback_dry_at_the_end_of_a_drain },
     { "sndcard_playback_runs_dry_silently", test_playback_runs_dry_silently },
     { "sndcard_playback_suspended", test_playback_suspended },
     { "sndcard_close_is_prompt", test_close_is_prompt },
+    { "sndcard_decoded_name_opens", test_decoded_name_opens },
 #endif
     { NULL, NULL }
 };

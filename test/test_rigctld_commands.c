@@ -6156,6 +6156,158 @@ static void test_cmd_stream_open_option_limit(void)
     stream_test_end(rig);
 }
 
+/* A malformed option fails the open, and the text after it is discarded
+ * instead of running as further commands. */
+static void test_cmd_stream_open_malformed_option(void)
+{
+    char oversized_key[80], oversized_value[640];
+    memset(oversized_key, 'k', sizeof(oversized_key));
+    memcpy(oversized_key + 70, "=1", 3);
+    memset(oversized_value, 'v', sizeof(oversized_value));
+    memcpy(oversized_value, "mtu=", 4);
+    oversized_value[sizeof(oversized_value) - 1] = '\0';
+
+    const char *const options[] =
+    {
+        "foo", "channels=2 foo", oversized_key, oversized_value
+    };
+
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++)
+    {
+        RIG *rig = stream_test_begin();
+        TEST_ASSERT(rig != NULL);
+        FILE *fin = tmpfile();
+        FILE *fout = tmpfile();
+        TEST_ASSERT(fin && fout);
+        int vfo_opt = 0, ext_resp = 0;
+        char sep = '\n';
+        ptt_t ptt = RIG_PTT_ON;
+
+        TEST_CASE_("option %zu: %.20s", i, options[i]);
+        TEST_ASSERT(rig_set_ptt(rig, RIG_VFO_CURR, RIG_PTT_OFF) == RIG_OK);
+        fprintf(fin, "+\\stream_open AUDIO_RX PCM_S16 48000 %s T 1\n", options[i]);
+        fputs("+\\stream_open AUDIO_RX PCM_S16 48000 channels=2\n", fin);
+        rewind(fin);
+
+        errno = 0;
+        TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                                '\n', &ext_resp, &sep, 0) == -RIG_EINVAL);
+        TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
+
+        errno = 0;
+        TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                                '\n', &ext_resp, &sep, 0) == RIG_OK);
+        TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 1);
+        TEST_CHECK(rig_get_ptt(rig, RIG_VFO_CURR, &ptt) == RIG_OK);
+        TEST_CHECK(ptt == RIG_PTT_OFF);
+
+        fclose(fin);
+        fclose(fout);
+        stream_test_end(rig);
+    }
+}
+
+
+static void test_cmd_stream_open_unsupported_option(void)
+{
+    static const struct
+    {
+        const char *option;
+        int accepted;
+    } cases[] =
+    {
+        { "unknown=1", 0 },
+        { "chanels=2", 0 },
+        { "channels=2 unknown=1", 0 },
+        { "channels=abc", 0 },
+        { "channels=256", 0 },
+        { "channels=0 channels=2", 0 },
+        { "require_native=,", 0 },
+        { "require_native=,,,", 0 },
+        { "require_native=", 1 },
+        { "require_native=NONE", 1 },
+        { "mtu=-1", 0 },
+        { "mtu=1500x", 0 },
+        { "mtu=", 0 },
+        { "ttl=0", 0 },
+        { "metadata_interval=60001", 0 },
+        { "metadata_refresh=-1", 0 },
+        { "transport_buffer_ms=60001", 0 },
+        { "transport_buffer_bytes=8388609", 0 },
+        { "time_stale_coarse=3600001", 0 },
+        { "time_stale_invalidate=3600001", 0 },
+        { "keepalive_timeout=4", 0 },
+        { "keepalive_timeout=3601", 0 },
+        { "keepalive_timeout=0", 1 },
+        { "keepalive_timeout=5 keepalive_timeout=00", 1 },
+        { "keepalive_timeout=3600 keepalive_timeout=+0", 1 },
+        { "metadata_interval=0 mtu=0 transport_buffer_bytes=0", 1 },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        RIG *rig = stream_test_begin();
+        TEST_ASSERT(rig != NULL);
+        char command[160], response[1024] = "";
+        int expected = cases[i].accepted ? RIG_OK : -RIG_EINVAL;
+        int code;
+
+        TEST_CASE(cases[i].option);
+        snprintf(command, sizeof(command),
+                 "\\stream_open AUDIO_RX PCM_S16 48000 %s", cases[i].option);
+        int ret = run_cmd(rig, command, response, sizeof(response));
+        TEST_CHECK(ret == expected);
+        TEST_MSG("ret: got %d", ret);
+        TEST_CHECK(parse_rprt_code(response, &code) == 0 && code == expected);
+        TEST_MSG("response: %s", response);
+        TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry)
+                   == cases[i].accepted);
+
+        if (cases[i].accepted)
+        {
+            int id, port;
+            TEST_ASSERT(parse_open_response(response, &id, &port) == 0);
+            struct rigctld_stream *s = rigctld_stream_registry_find_by_id(
+                                           &g_stream_registry, id);
+            TEST_ASSERT(s != NULL);
+            TEST_CHECK(s->subscribe_timeout_s == g_stream_registry.keepalive_timeout_s);
+        }
+
+        stream_test_end(rig);
+    }
+}
+
+
+#ifndef _WIN32
+static void test_cmd_stream_open_read_error(void)
+{
+    RIG *rig = stream_test_begin();
+    TEST_ASSERT(rig != NULL);
+    int fds[2];
+    TEST_ASSERT(pipe(fds) == 0);
+    TEST_ASSERT(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    FILE *fin = fdopen(fds[0], "r");
+    FILE *fout = tmpfile();
+    TEST_ASSERT(fin && fout);
+    int vfo_opt = 0, ext_resp = 0;
+    char sep = '\n';
+
+    /* Leave the writer open so the next read fails with EAGAIN, not EOF. */
+    const char line[] = "+\\stream_open AUDIO_RX PCM_S16 48000 channels=2 ";
+    TEST_ASSERT(write(fds[1], line, sizeof(line) - 1) == sizeof(line) - 1);
+    errno = 0;
+    TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                            '\n', &ext_resp, &sep, 0) == RIGCTL_PARSE_ERROR);
+    TEST_CHECK(ferror(fin));
+    TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
+    close(fds[1]);
+    fclose(fin);
+    fclose(fout);
+    stream_test_end(rig);
+}
+#endif
+
+
 /* #13: Non-ext_resp streaming commands are rejected */
 void test_cmd_stream_requires_ext_resp(void)
 {
@@ -6170,39 +6322,29 @@ void test_cmd_stream_requires_ext_resp(void)
     int ext_resp = 0;
     char resp_sep = '\n';
 
-    fprintf(fin, "\\stream_open AUDIO_RX PCM_S16 48000\n");
+    fputs("\\stream_open AUDIO_RX PCM_S16 48000 channels=2\n", fin);
+    fputs("+\\stream_open AUDIO_RX PCM_S16 48000 channels=2\n", fin);
     rewind(fin);
 
     errno = 0;
     int retval = rigctl_parse(rig, fin, fout, NULL, 0, NULL,
                               1, 0, &vfo_opt, '\n', &ext_resp, &resp_sep, 0);
 
-    fflush(fout);
-    long len = ftell(fout);
-    rewind(fout);
-
-    if (len > 0 && (size_t)len < sizeof(buf))
-    {
-        size_t got = fread(buf, 1, len, fout);
-        buf[got] = '\0';
-    }
-    else
-    {
-        buf[0] = '\0';
-    }
-
-    fclose(fin);
-    fclose(fout);
-
-    /* Should be rejected with EPROTO error */
-    TEST_CHECK(retval != 0);
-    TEST_MSG("non-ext_resp retval: got %d, expected nonzero", retval);
-    TEST_CHECK(strstr(buf, "RPRT") != NULL);
-    TEST_MSG("output: %s", buf);
-
-    /* No stream should have been created */
+    TEST_CHECK(retval == -RIG_EPROTO);
     TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
 
+    errno = 0;
+    TEST_CHECK(rigctl_parse(rig, fin, fout, NULL, 0, NULL, 1, 0, &vfo_opt,
+                            '\n', &ext_resp, &resp_sep, 0) == RIG_OK);
+    TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 1);
+
+    rewind(fout);
+    buf[fread(buf, 1, sizeof(buf) - 1, fout)] = '\0';
+    int code;
+    TEST_CHECK(parse_rprt_code(buf, &code) == 0 && code == -RIG_EPROTO);
+    TEST_MSG("output: %s", buf);
+    fclose(fin);
+    fclose(fout);
     stream_test_end(rig);
 }
 
@@ -6860,8 +7002,15 @@ void test_cmd_stream_open_multicast_bad_addr(void)
     int ret = run_cmd(rig,
                       "\\stream_open AUDIO_RX PCM_S16 48000 multicast=192.168.1.1:5000",
                       buf, sizeof(buf));
-    TEST_CHECK(ret != 0);
+    TEST_CHECK(ret == -RIG_EINVAL);
     TEST_MSG("non-multicast address should be rejected, got ret=%d", ret);
+
+    /* Dummy needs a format conversion, so opening it first returns ENAVAIL. */
+    ret = run_cmd(rig, "\\stream_open AUDIO_RX PCM_S16 48000 "
+                       "require_native=ALL multicast=192.168.1.1:5000",
+                  buf, sizeof(buf));
+    TEST_CHECK(ret == -RIG_EINVAL);
+    TEST_MSG("invalid address should take precedence, got ret=%d", ret);
 
     TEST_CHECK(rigctld_stream_registry_count(&g_stream_registry) == 0);
 
@@ -8329,6 +8478,11 @@ TEST_LIST =
     /* stream_open — happy paths with backend verification */
     { "cmd_stream_open_kv_config_params",   test_cmd_stream_open_kv_config_params },
     { "cmd_stream_open_option_limit",       test_cmd_stream_open_option_limit },
+    { "cmd_stream_open_malformed_option",   test_cmd_stream_open_malformed_option },
+#ifndef _WIN32
+    { "cmd_stream_open_read_error",         test_cmd_stream_open_read_error },
+#endif
+    { "cmd_stream_open_unsupported_option", test_cmd_stream_open_unsupported_option },
     { "cmd_stream_open_kv_transport_buffer", test_cmd_stream_open_kv_transport_buffer },
     { "cmd_stream_open_audio",              test_cmd_stream_open_audio },
     { "cmd_stream_open_iq",                 test_cmd_stream_open_iq },

@@ -112,7 +112,6 @@ static void dump_stream_entry(FILE *fout, const struct rig_stream_caps *e,
 
 int dumpcaps_stream_state(RIG *rig, FILE *fout)
 {
-    const struct rig_stream_ops *ops = stream_ops_for(rig);
     int count = rig_stream_caps_count(rig);
     int i;
 
@@ -121,8 +120,8 @@ int dumpcaps_stream_state(RIG *rig, FILE *fout)
      * connection publishes them as session caps, and this is where they
      * show; the model declaration is dump_caps' business. */
     fprintf(fout, "Has data streaming support: %s\n",
-            (count > 0 && ops->stream_open && ops->stream_close)
-            ? "Y" : "N");
+            (count > 0 && STREAM_OP(rig, stream_open)
+             && STREAM_OP(rig, stream_close)) ? "Y" : "N");
 
     if (count == 0)
     {

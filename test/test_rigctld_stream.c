@@ -1545,6 +1545,10 @@ void test_multicast_addr_parse_invalid(void)
 
     /* Port only */
     TEST_CHECK(rigctld_stream_multicast_addr_parse(":5000", &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("239.1.2.3:0",
+            &addr, &addrlen) == -1);
+    TEST_CHECK(rigctld_stream_multicast_addr_parse("[ff02::1]:65536",
+            &addr, &addrlen) == -1);
 }
 
 
@@ -1808,7 +1812,7 @@ void test_kv_parse_multiple_pairs(void)
 void test_kv_parse_empty_line(void)
 {
     FILE *f = tmpfile();
-    fprintf(f, "\n");
+    fprintf(f, "\n \t\v\f\nnext=value\n");
     rewind(f);
 
     struct hamlib_kv_pair kv[4];
@@ -1816,6 +1820,9 @@ void test_kv_parse_empty_line(void)
 
     TEST_CHECK(n == 0);
     TEST_MSG("n=%d, expected 0", n);
+    TEST_CHECK(hamlib_parse_kv_args(f, kv, 4) == 0);
+    TEST_ASSERT(hamlib_parse_kv_args(f, kv, 4) == 1);
+    TEST_CHECK(strcmp(kv[0].key, "next") == 0);
 
     fclose(f);
 }
@@ -1830,8 +1837,8 @@ void test_kv_parse_no_equals(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1", n);
 
     fclose(f);
 }
@@ -1882,10 +1889,8 @@ void test_kv_parse_mixed_valid_invalid(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    /* Should parse "a=1" then stop at "notpair" (no '=') */
-    TEST_CHECK(n == 1);
-    TEST_MSG("n=%d, expected 1 (stops at non-kv token)", n);
-    TEST_CHECK(strcmp(kv[0].key, "a") == 0);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (non-kv token)", n);
 
     fclose(f);
 }
@@ -1905,8 +1910,8 @@ void test_kv_parse_overflow_rejected(void)
     struct hamlib_kv_pair kv[4];
     int n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0 (oversized key rejected)", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (oversized key rejected)", n);
     fclose(f);
 
     /* Value longer than 512 chars */
@@ -1919,8 +1924,22 @@ void test_kv_parse_overflow_rejected(void)
 
     n = hamlib_parse_kv_args(f, kv, 4);
 
-    TEST_CHECK(n == 0);
-    TEST_MSG("n=%d, expected 0 (oversized value rejected)", n);
+    TEST_CHECK(n == -1);
+    TEST_MSG("n=%d, expected -1 (oversized value rejected)", n);
+    fclose(f);
+}
+
+
+static void test_kv_parse_embedded_nul(void)
+{
+    FILE *f = tmpfile();
+    TEST_ASSERT(f != NULL);
+    struct hamlib_kv_pair kv[2];
+    fputs("channels=2", f);
+    fputc('\0', f);
+    fputs("junk\n", f);
+    rewind(f);
+    TEST_CHECK(hamlib_parse_kv_args(f, kv, 2) == -1);
     fclose(f);
 }
 
@@ -3859,6 +3878,7 @@ TEST_LIST =
     { "kv_parse_leading_whitespace", test_kv_parse_leading_whitespace },
     { "kv_parse_mixed_valid_invalid", test_kv_parse_mixed_valid_invalid },
     { "kv_parse_overflow_rejected",  test_kv_parse_overflow_rejected },
+    { "kv_parse_embedded_nul",       test_kv_parse_embedded_nul },
     { "kv_parse_empty_value",        test_kv_parse_empty_value },
 
     /* Network stream helpers */

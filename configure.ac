@@ -149,11 +149,19 @@ AM_PROG_CC_C_O
 ## ------------------------------------------ ##
 
 AC_CHECK_HEADERS([errno.h fcntl.h getopt.h limits.h locale.h malloc.h \
-netdb.h sgtty.h stddef.h termio.h termios.h values.h \
+netdb.h ifaddrs.h sgtty.h stddef.h termio.h termios.h values.h \
 arpa/inet.h dev/ppbus/ppbconf.hdev/ppbus/ppi.h \
 linux/hidraw.h linux/ioctl.h linux/parport.h linux/ppdev.h  netinet/in.h \
 sys/ioccom.h sys/ioctl.h sys/param.h sys/socket.h sys/stat.h sys/time.h \
 sys/select.h glob.h ])
+
+dnl on some systems net/if.h needs these two before it
+AC_CHECK_HEADERS([net/if.h], [], [], [[
+#include <sys/types.h>
+#ifdef HAVE_SYS_SOCKET_H
+#include <sys/socket.h>
+#endif
+]])
 
 dnl set host_os variable
 AC_CANONICAL_HOST
@@ -345,7 +353,7 @@ dnl Checks for library functions.
 AC_CHECK_FUNCS([cfmakeraw floor getpagesize getpagesize gettimeofday inet_ntoa \
 ioctl memchr memmove memset pow rint select setitimer setlocale sigaction signal \
 snprintf socket sqrt strchr strdup strerror strncasecmp strrchr strstr strtol \
-glob socketpair open_memstream ])
+glob socketpair open_memstream getifaddrs if_nametoindex ])
 AC_FUNC_ALLOCA
 
 dnl AC_LIBOBJ replacement functions directory
@@ -643,14 +651,23 @@ AS_IF([test x"${cf_with_samplerate}" = "xyes"], [
 
 AC_SUBST([HAMLIB_PC_SAMPLERATE])
 
-dnl Check for ALSA, used for the sound card stream source.
+dnl Check for ALSA, used for the sound card stream source. It is looked for
+dnl by default on Linux only: no other system was tried. Elsewhere --with-alsa
+dnl asks for it. In a cross build pkg-config may answer for the build machine,
+dnl so what it names is linked once before it is used. macOS has CoreAudio
+dnl instead, below: a build has one backend.
 AC_MSG_CHECKING([whether to use ALSA for the sound card stream source])
 AC_ARG_WITH([alsa],
-    [AS_HELP_STRING([--without-alsa],
-        [disable the ALSA sound card stream source @<:@default=yes@:>@])],
-        [cf_with_alsa=$with_alsa],
-        [cf_with_alsa=yes]
+    [AS_HELP_STRING([--with-alsa],
+        [use ALSA for the sound card stream source @<:@default=yes on Linux, no elsewhere@:>@])],
+        [AS_IF([test x"$with_alsa" = "xno"], [cf_with_alsa=no], [cf_with_alsa=yes])],
+        [AS_CASE(["$host_os"],
+            [linux-android*], [cf_with_alsa=no],
+            [linux*], [cf_with_alsa=yes],
+            [cf_with_alsa=no])]
     )
+
+AS_CASE(["$host_os"], [darwin*], [cf_with_alsa=no])
 
 AC_MSG_RESULT([$cf_with_alsa])
 
@@ -659,16 +676,195 @@ HAMLIB_PC_ALSA=""
 AS_IF([test x"${cf_with_alsa}" = "xyes"], [
     PKG_CHECK_MODULES([ALSA],
                       [alsa],
-                      [AC_DEFINE([HAVE_ALSA],
-                          [1],
-                          [Define if ALSA (alsa-lib) is available])
-                      HAMLIB_PC_ALSA="alsa"],
+                      [],
                       [AC_MSG_WARN([ALSA not found, the sound card stream source will be disabled])
                       cf_with_alsa=no
                       ])
     ])
 
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    cf_save_CFLAGS="$CFLAGS"
+    cf_save_LIBS="$LIBS"
+    CFLAGS="$CFLAGS $ALSA_CFLAGS"
+    LIBS="$ALSA_LIBS $LIBS"
+    AC_MSG_CHECKING([whether a program links with ALSA])
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <alsa/asoundlib.h>]],
+                                    [[snd_pcm_t *pcm = NULL;
+                                      return snd_pcm_close(pcm);]])],
+                   [AC_MSG_RESULT([yes])],
+                   [AC_MSG_RESULT([no])
+                   AC_MSG_WARN([ALSA was found but does not link for this host, the sound card stream source will be disabled])
+                   cf_with_alsa=no
+                   ALSA_CFLAGS=""
+                   ALSA_LIBS=""
+                   ])
+    CFLAGS="$cf_save_CFLAGS"
+    LIBS="$cf_save_LIBS"
+    ])
+
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [
+    AC_DEFINE([HAVE_ALSA],
+        [1],
+        [Define if ALSA (alsa-lib) is available])
+    HAMLIB_PC_ALSA="alsa"
+    ])
+
 AC_SUBST([HAMLIB_PC_ALSA])
+
+dnl Check for CoreAudio's audio queues, used for the same on macOS.
+AC_MSG_CHECKING([whether to use CoreAudio for the sound card stream source])
+AC_ARG_WITH([coreaudio],
+    [AS_HELP_STRING([--without-coreaudio],
+        [disable the CoreAudio sound card stream source @<:@default=yes@:>@])],
+        [cf_with_coreaudio=$with_coreaudio],
+        [cf_with_coreaudio=yes]
+    )
+
+AS_CASE(["$host_os"], [darwin*], [], [cf_with_coreaudio=no])
+
+AC_MSG_RESULT([$cf_with_coreaudio])
+
+COREAUDIO_LIBS=""
+
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [
+    AC_CHECK_HEADER([AudioToolbox/AudioQueue.h],
+                    [AC_DEFINE([HAVE_COREAUDIO],
+                        [1],
+                        [Define if CoreAudio (AudioToolbox) is available])
+                    COREAUDIO_LIBS="-framework AudioToolbox -framework CoreAudio -framework CoreFoundation"],
+                    [AC_MSG_WARN([AudioToolbox not found, the sound card stream source will be disabled])
+                    cf_with_coreaudio=no
+                    ])
+    ])
+
+AC_SUBST([COREAUDIO_LIBS])
+
+cf_sndcard_backend=no
+AS_IF([test x"${cf_with_alsa}" = "xyes"], [cf_sndcard_backend=ALSA])
+AS_IF([test x"${cf_with_coreaudio}" = "xyes"], [cf_sndcard_backend=CoreAudio])
+AM_CONDITIONAL([HAVE_COREAUDIO], [test x"${cf_sndcard_backend}" = "xCoreAudio"])
+AS_IF([test x"${cf_sndcard_backend}" != "xno"], [
+    AC_DEFINE([HAVE_STREAM_SNDCARD],
+        [1],
+        [Define if a sound card stream source is built])
+    ])
+
+
+dnl DNS-SD announcement of the network daemons (--announce), by the system's
+dnl responder: the dns_sd.h API, Avahi's client library or Windows' own functions.
+dnl Default is to look for them.
+AC_MSG_CHECKING([whether to look for a DNS-SD responder API])
+AC_ARG_WITH([dnssd],
+    [AS_HELP_STRING([--without-dnssd],
+        [disable the DNS-SD (Bonjour, Avahi, Windows) announcement of rigctld, rotctld and ampctld @<:@default=check@:>@])],
+        [cf_with_dnssd=$with_dnssd],
+        [cf_with_dnssd=yes]
+    )
+
+AC_MSG_RESULT([$cf_with_dnssd])
+
+dnl HL_TRY_DNS_SD([LIBRARY]): does dns_sd.h's DNSServiceRegister link with it?
+dnl The header has to be included and the function called as declared: it is
+dnl __stdcall on 32 bit Windows, where AC_CHECK_LIB would not find it.
+AC_DEFUN([HL_TRY_DNS_SD], [
+    AC_MSG_CHECKING([for DNSServiceRegister ]m4_ifblank([$1], [[without a library]], [[in $1]]))
+    hamlib_saved_LIBS="$LIBS"
+    LIBS="$1 $LIBS"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <dns_sd.h>]],
+        [[DNSServiceRef ref;
+          return DNSServiceRegister(&ref, 0, 0, "test", "_test._tcp",
+                                    0, 0, 0, 0, 0, 0, 0) != 0;]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=dns_sd
+         DNSSD_LIBS="$1"],
+        [AC_MSG_RESULT([no])])
+    LIBS="$hamlib_saved_LIBS"
+])
+
+dnl HL_TRY_AVAHI: does the avahi-client that pkg-config found link?  In a cross
+dnl build it can be the build machine's.
+AC_DEFUN([HL_TRY_AVAHI], [
+    AC_MSG_CHECKING([whether avahi-client can be linked])
+    hamlib_saved_CFLAGS="$CFLAGS"
+    hamlib_saved_LIBS="$LIBS"
+    CFLAGS="$CFLAGS $AVAHI_CLIENT_CFLAGS"
+    LIBS="$AVAHI_CLIENT_LIBS $LIBS"
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[#include <avahi-client/client.h>
+#include <avahi-common/thread-watch.h>]],
+        [[int error = 0;
+          AvahiThreadedPoll *threaded = avahi_threaded_poll_new();
+          return !avahi_client_new(avahi_threaded_poll_get(threaded),
+                                   AVAHI_CLIENT_NO_FAIL, 0, 0, &error);]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=avahi
+         DNSSD_CFLAGS="$AVAHI_CLIENT_CFLAGS"
+         DNSSD_LIBS="$AVAHI_CLIENT_LIBS"],
+        [AC_MSG_RESULT([no])])
+    CFLAGS="$hamlib_saved_CFLAGS"
+    LIBS="$hamlib_saved_LIBS"
+])
+
+dnl HL_TRY_WINDNS: does windns.h declare Windows' own DNS-SD functions?  They are
+dnl looked up in dnsapi.dll at run time, so that the daemons still start on a
+dnl Windows without them: nothing to link here.  The adapter list is iphlpapi's.
+dnl Cygwin has the header too, but its sockets do not go with winsock2.h.
+AC_DEFUN([HL_TRY_WINDNS], [
+    AC_MSG_CHECKING([for the DNS-SD types in windns.h])
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[#ifndef _WIN32
+#error "not Windows"
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#include <windns.h>]],
+        [[DNS_SERVICE_INSTANCE instance = { 0 };
+          DNS_SERVICE_REGISTER_REQUEST request = { 0 };
+          request.pServiceInstance = &instance;
+          return request.pServiceInstance->wPort;]])],
+        [AC_MSG_RESULT([yes])
+         cf_with_dnssd=windns
+         DNSSD_LIBS="-liphlpapi"],
+        [AC_MSG_RESULT([no])])
+])
+
+DNSSD_CFLAGS=""
+DNSSD_LIBS=""
+
+AS_IF([test x"${cf_with_dnssd}" != "xno"], [
+    cf_with_dnssd=no
+
+    dnl macOS has it in its system library
+    HL_TRY_DNS_SD([])
+
+    dnl before -ldns_sd, which can be Avahi's compatibility library
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [
+        PKG_CHECK_MODULES([AVAHI_CLIENT], [avahi-client],
+                          [HL_TRY_AVAHI], [:])
+        ])
+
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_WINDNS])
+
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldns_sd])])
+    AS_IF([test x"${cf_with_dnssd}" = "xno"], [HL_TRY_DNS_SD([-ldnssd])])
+
+    AS_IF([test x"${cf_with_dnssd}" = "xno"],
+          [AC_MSG_WARN([neither dns_sd.h, avahi-client nor windns.h with DNS-SD functions found, the --announce option of rigctld, rotctld and ampctld will not be available])])
+    ])
+
+AS_IF([test x"${cf_with_dnssd}" = "xdns_sd"],
+      [AC_DEFINE([HAVE_DNSSD_DNS_SD], [1],
+                 [Define if DNS-SD announcements use the dns_sd.h API])])
+AS_IF([test x"${cf_with_dnssd}" = "xavahi"],
+      [AC_DEFINE([HAVE_DNSSD_AVAHI], [1],
+                 [Define if DNS-SD announcements use Avahi's client library])])
+AS_IF([test x"${cf_with_dnssd}" = "xwindns"],
+      [AC_DEFINE([HAVE_DNSSD_WINDNS], [1],
+                 [Define if DNS-SD announcements use Windows' own functions])])
+
+AC_SUBST([DNSSD_CFLAGS])
+AC_SUBST([DNSSD_LIBS])
+AM_CONDITIONAL([DNSSD_DNS_SD], [test x"${cf_with_dnssd}" = "xdns_sd"])
+AM_CONDITIONAL([DNSSD_AVAHI], [test x"${cf_with_dnssd}" = "xavahi"])
+AM_CONDITIONAL([DNSSD_WINDNS], [test x"${cf_with_dnssd}" = "xwindns"])
 
 
 dnl libxml2 required for rigmem XML support; make it build time optional.
@@ -1111,7 +1307,8 @@ echo \
     With Readline support           ${cf_with_readline_support}
     With INDI support               ${cf_with_indi_support}
     With libsamplerate support      ${cf_with_samplerate}
-    With ALSA sound card streams    ${cf_with_alsa}
+    With sound card streams         ${cf_sndcard_backend}
+    With DNS-SD announcement        ${cf_with_dnssd}
 
     Enable HTML rig feature matrix  ${cf_enable_html_matrix}
     Enable WinRadio                 ${cf_with_winradio}
